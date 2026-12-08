@@ -50,7 +50,7 @@ PEAK_DECIMALS = 5
 _LEVEL_RE = re.compile(r"\[(panic|fatal|error|warning|info|verbose|debug|trace)\] ")
 _ADDRESS_RE = re.compile(r" @ 0x[0-9a-fA-F]+")
 _RESAMPLE_RE = re.compile(
-    r"auto_aresample.*?ch:(\d+) chl:(.+?) fmt:\S+ r:(\d+)Hz -> ch:(\d+) chl:(.+?) fmt:\S+ r:(\d+)Hz"
+    r"auto_(?:aresample|resampler).*?ch:(\d+) chl:(.+?) fmt:\S+ r:(\d+)Hz -> ch:(\d+) chl:(.+?) fmt:\S+ r:(\d+)Hz"
 )
 _ERROR_LEVELS = frozenset({"panic", "fatal", "error"})
 #: FFmpeg's PCM decoder on a final packet shorter than one sample frame (for example the padding

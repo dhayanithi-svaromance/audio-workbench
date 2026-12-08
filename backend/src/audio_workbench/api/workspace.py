@@ -68,6 +68,7 @@ from ..spectrogram import (
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 PROXY_TIMEOUT_SECONDS = 1800
 PROXY_MAX_CHANNELS = 8  # FLAC carries at most 8 channels
+PLAYBACK_MAX_CHANNELS = 8  # browsers refuse to play more, whatever the container
 SPECTROGRAMS_KEPT_PER_FILE = 2
 PROGRESS_INTERVAL_SECONDS = 0.1
 OWNER_FILE = "owner.pid"
@@ -126,8 +127,20 @@ class OpenFile:
         stream = rep.audio_streams[0] if rep.audio_streams else None
         if stream is None:
             return {"kind": "none", "url": None, "ready": False, "note": "This file has no audio stream to play."}
+        channels = self.pcm.channels if self.pcm is not None else stream.channels
+        if channels and channels > PLAYBACK_MAX_CHANNELS:
+            return {
+                "kind": "none",
+                "url": None,
+                "ready": False,
+                "note": (
+                    f"Playback is not available for this file: it has {channels} channels, and browsers and the "
+                    f"FLAC playback proxy handle at most {PLAYBACK_MAX_CHANNELS}. The analysis is unaffected."
+                ),
+            }
         key = (rep.container.format_name or "", stream.codec_name or "")
-        if key in _NATIVE_PLAYBACK and not getattr(stream, "decoder_override", None):
+        depth_ok = stream.stored_bit_depth is None or stream.stored_bit_depth <= 24
+        if key in _NATIVE_PLAYBACK and depth_ok and not getattr(stream, "decoder_override", None):
             return {
                 "kind": "original",
                 "url": f"/api/files/{self.file_id}/original",
@@ -467,7 +480,7 @@ class Workspace:
                 "-f", "f32le", "-ar", str(pcm.sample_rate_hz), "-ac", str(pcm.channels),
                 "-i", media_url(pcm.pcm_path),
                 "-map_metadata", "-1",
-                "-c:a", "flac", "-sample_fmt", "s32",
+                "-c:a", "flac", "-sample_fmt", "s32", "-bits_per_raw_sample", "24",
                 "-progress", "pipe:1",
                 "-f", "flac", media_url(tmp),
             ]

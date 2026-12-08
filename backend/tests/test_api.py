@@ -337,6 +337,19 @@ def test_proxy_is_refused_honestly_above_eight_channels(client, tmp_path):
     r = ensure(client, fid, "proxy")
     assert r.status_code == 422 and r.json()["code"] == "proxy_unsupported" and "10 channels" in r.json()["detail"]
     assert client.get(f"/api/files/{fid}/waveform").status_code == 200  # the analysis still works
+    playback = client.get(f"/api/files/{fid}").json()["playback"]
+    assert playback["kind"] == "none" and playback["url"] is None and "10 channels" in playback["note"]
+
+
+def test_playback_is_not_offered_for_originals_a_browser_cannot_play(client, tmp_path):
+    """A 16-bit WAV is normally played from its own bytes, but not with more than eight channels."""
+    wide = tmp_path / "wide.wav"
+    ffmpeg("-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "0.1", "-ac", "12", "-c:a", "pcm_s16le", str(wide))
+    body = upload(client, wide).json()
+    assert body["playback"]["kind"] == "none" and body["playback"]["ready"] is False
+    stereo = tmp_path / "stereo.wav"
+    ffmpeg("-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "0.1", "-c:a", "pcm_s16le", str(stereo))
+    assert upload(client, stereo).json()["playback"]["kind"] == "original"
 
 
 def test_proxy_clips_only_what_is_over_full_scale_and_says_so(client, tmp_path):
