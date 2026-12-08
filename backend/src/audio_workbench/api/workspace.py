@@ -323,17 +323,15 @@ class Workspace:
             view, _ = self.jobs.submit("decode", fid, {}, lambda ctx: self._run_decode(fid, ctx))
             return False, view
         if kind == "proxy":
-            if not of.needs_proxy():
+            playback = of.playback()
+            if playback["kind"] == "original":
                 return True, None
+            if playback["kind"] == "none":
+                has_audio = bool(of.technical.analysis.results.audio_streams)
+                raise Problem(422, "proxy_unsupported" if has_audio else "no_audio_stream", playback["note"])
             if of.proxy_path is not None:
                 return True, self.jobs.latest("proxy", fid, {})
-            pcm = self.require_decoded(of)
-            if pcm.channels > PROXY_MAX_CHANNELS:
-                raise Problem(
-                    422, "proxy_unsupported",
-                    f"Playback is not available for this file: it has {pcm.channels} channels and the FLAC playback "
-                    f"proxy carries at most {PROXY_MAX_CHANNELS}. The analysis is unaffected.",
-                )
+            self.require_decoded(of)
             view, _ = self.jobs.submit("proxy", fid, {}, lambda ctx: self._run_proxy(fid, ctx))
             return False, view
         if kind == "spectrogram":

@@ -216,7 +216,8 @@ def test_file_without_audio_is_handled_everywhere(client, tmp_path):
     r = ensure(client, fid, "decode")
     assert r.status_code == 422 and r.json()["code"] == "no_audio_stream"
     assert client.get(f"/api/files/{fid}/proxy").status_code == 404
-    assert ensure(client, fid, "proxy").json()["ready"] is True  # nothing to make
+    r = ensure(client, fid, "proxy")
+    assert r.status_code == 422 and r.json()["code"] == "no_audio_stream"  # not "ready": there is nothing to play
     assert ensure(client, fid, "spectrogram").json()["code"] == "decode_not_started"
     assert client.get(f"/api/files/{fid}/waveform").status_code == 409
 
