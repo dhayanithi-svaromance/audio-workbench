@@ -9,9 +9,35 @@ export function technicalReportExport<A, B>(technical: A, decodeCheck: B | null)
   return decodeCheck === null ? [technical] : [technical, decodeCheck];
 }
 
-const NUMBER_ARRAY = /\[\s*(-?\d[\d.eE+-]*(?:,\s*-?\d[\d.eE+-]*)*)\s*\]/g;
+/** A value JSON can hold; anything else (undefined, a function) is left out of objects, as JSON.stringify does. */
+function isWritable(value: unknown): boolean {
+  return value !== undefined && typeof value !== "function" && typeof value !== "symbol";
+}
 
-/** Indented JSON with arrays of numbers kept on one line (peak arrays have thousands of values). */
+function write(value: unknown, indent: string): string {
+  if (Array.isArray(value)) {
+    if (value.length === 0) return "[]";
+    // Only a real array holding nothing but numbers is put on one line. Text is
+    // never inspected, so a file name or tag that looks like a list is left alone.
+    if (value.every((item) => typeof item === "number")) return `[${value.map((item) => JSON.stringify(item)).join(", ")}]`;
+    const inner = `${indent}  `;
+    return `[\n${value.map((item) => inner + (isWritable(item) ? write(item, inner) : "null")).join(",\n")}\n${indent}]`;
+  }
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value).filter(([, item]) => isWritable(item));
+    if (entries.length === 0) return "{}";
+    const inner = `${indent}  `;
+    return `{\n${entries.map(([key, item]) => `${inner}${JSON.stringify(key)}: ${write(item, inner)}`).join(",\n")}\n${indent}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+/**
+ * Indented JSON, exactly what JSON.stringify(value, null, 2) gives, except that an
+ * array of numbers is kept on one line (peak arrays have thousands of values). The
+ * value is written structurally; the finished text is never edited, so every string
+ * in it reads back exactly as it went in.
+ */
 export function toReportJson(value: unknown): string {
-  return JSON.stringify(value, null, 2).replace(NUMBER_ARRAY, (_match, inner: string) => `[${inner.replace(/\s+/g, " ")}]`);
+  return write(value, "");
 }
