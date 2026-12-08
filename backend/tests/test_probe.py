@@ -498,7 +498,7 @@ def test_vorbis_nominal_bitrate_is_not_shown_as_the_bitrate(rates):
     overall = env.analysis.results.container.overall_bitrate_bps
     assert s.nominal_bitrate_bps == 112000  # what the Vorbis header declares for -q:a 3
     assert s.bitrate_source == "measured"
-    assert s.bitrate_bps == pytest.approx(packet_average(rates["vorbis"], s.index, s.duration_seconds), rel=1e-6)
+    assert s.bitrate_bps == pytest.approx(packet_average(rates["vorbis"], s.index, s.duration_seconds), abs=1)  # whole bits per second
     assert s.bitrate_bps <= overall < s.nominal_bitrate_bps  # an average cannot exceed the whole file
     assert "112000 bps" in s.bitrate_note and "nominal" in s.bitrate_note
 
