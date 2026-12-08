@@ -7,12 +7,12 @@ import {
   onServiceUnreachable,
   openFile,
   ServiceUnreachableError,
-  type Health,
   type OpenedFile,
 } from "./api";
 import { DropZone } from "./components/DropZone";
 import { FileView, type Tab } from "./components/FileView";
 import { emptyFileList, fileListReducer, type FileListAction, type FileListState } from "./fileList";
+import { serviceAnswered, serviceUnreachable, type ServiceState } from "./serviceState";
 
 /** The product's sections (spec §5). Only implemented sections are enabled. */
 const SECTIONS: { id: Tab | null; label: string; phase?: number }[] = [
@@ -43,7 +43,6 @@ interface Pending {
   message?: string;
 }
 
-type ServiceState = { status: "checking" } | { status: "ok"; health: Health } | { status: "down" };
 
 const reducer = (state: FileListState<OpenedFile>, action: FileListAction<OpenedFile>) => fileListReducer(state, action);
 
@@ -68,10 +67,11 @@ export default function App() {
     const giveUp = setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS);
     try {
       const health = await getHealth(controller.signal);
-      setService({ status: "ok", health });
+      // An unchanged answer keeps the same state object, so a routine check re-renders nothing.
+      setService((current) => serviceAnswered(current, health));
       return true;
     } catch {
-      setService({ status: "down" });
+      setService(serviceUnreachable);
       return false;
     } finally {
       clearTimeout(giveUp);
@@ -91,7 +91,7 @@ export default function App() {
       if (document.visibilityState === "visible") void run();
     };
     const unsubscribe = onServiceUnreachable(() => {
-      setService({ status: "down" });
+      setService(serviceUnreachable);
       clearTimeout(timer);
       if (!stopped) timer = setTimeout(run, HEALTH_RETRY_MS);
     });
