@@ -549,6 +549,28 @@ def _data_size_check(extent: DataExtent | None) -> tuple[DataSizeCheck | None, l
                 severity="info",
             )
         ]
+    if extent.unchunked_bytes:
+        stray = extent.unchunked_bytes
+        if extent.bytes_per_frame and extent.sample_rate_hz:
+            frames = stray // extent.bytes_per_frame
+            as_audio = f" If they are audio, that is {_plural(frames, 'sample frame')} ({frames / extent.sample_rate_hz:.3f} s)."
+        else:
+            as_audio = ""
+        declared = extent.declared_bytes or 0
+        length = (
+            f" ({declared // extent.bytes_per_frame / extent.sample_rate_hz:.3f} s)"
+            if extent.bytes_per_frame and extent.sample_rate_hz else ""
+        )
+        return check, [
+            Issue(
+                code="undeclared_data",
+                message=(
+                    f"{_plural(stray, 'byte')} inside the file's RIFF chunk follow the declared audio data without "
+                    f"forming valid chunks.{as_audio} Players, and this tool, read only the "
+                    f"{_plural(declared, 'declared byte')}{length}; the header's data size may be wrong."
+                ),
+            )
+        ]
     if not extent.missing_bytes:
         return check, []
     if extent.missing_frames is not None and extent.missing_seconds is not None:

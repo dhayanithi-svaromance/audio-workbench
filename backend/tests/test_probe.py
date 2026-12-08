@@ -1010,3 +1010,33 @@ def test_any_bytes_under_a_raw_extension_get_the_same_warning(tmp_path):
 def test_files_with_a_header_do_not_get_the_headerless_warning(media):
     for key in ("mono_s16", "flac", "mp3"):
         assert "headerless_format_assumed" not in codes(probe_file(media[key]))
+
+
+def test_wav_whose_header_declares_less_audio_than_it_holds_is_reported(tmp_path):
+    import struct
+
+    sr = 44100
+    x = (np.sin(np.arange(sr) * 2 * np.pi * 440 / sr) * 8000).astype("<i2")
+    frames = np.stack([x, x], 1).tobytes()
+
+    def wav(declared, payload, extra=b""):
+        fmt = struct.pack("<HHIIHH", 1, 2, sr, sr * 4, 4, 16)
+        body = b"WAVE" + b"fmt " + struct.pack("<I", 16) + fmt + b"data" + struct.pack("<I", declared) + payload + extra
+        return b"RIFF" + struct.pack("<I", len(body)) + body
+
+    lie = tmp_path / "lie.wav"
+    lie.write_bytes(wav(len(frames) // 2, frames))
+    issue = next(i for i in probe_file(lie).analysis.warnings if i.code == "undeclared_data")
+    assert "88,200 bytes" in issue.message and "22,050 sample frames (0.500 s)" in issue.message
+    # Ordinary things that follow the audio are not reported.
+    healthy = {
+        "plain.wav": wav(len(frames), frames),
+        "list.wav": wav(len(frames), frames, b"LIST" + struct.pack("<I", 8) + b"INFOabcd"),
+        "pad.wav": wav(len(frames), frames, b"\0"),
+    }
+    for name, data in healthy.items():
+        (tmp_path / name).write_bytes(data)
+    (tmp_path / "id3.wav").write_bytes(wav(len(frames), frames) + b"TAG" + bytes(125))  # after the RIFF end
+    for name in [*healthy, "id3.wav"]:
+        env = probe_file(tmp_path / name)
+        assert "undeclared_data" not in [i.code for i in env.analysis.warnings + env.analysis.errors], name

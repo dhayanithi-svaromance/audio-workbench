@@ -378,10 +378,18 @@ class DecodeResult:
     reference_duration_source: str | None
     reference_is_estimate: bool
     lossless: bool
+    #: Container format name as FFprobe gives it (e.g. "w64", "matroska,webm").
+    container_format: str | None = None
+    #: FFmpeg's sample format of the source stream (e.g. "dbl" for 64-bit float).
+    source_sample_format: str | None = None
 
     @property
     def decoded_duration_seconds(self) -> float:
         return self.decoded_frames / self.sample_rate_hz if self.sample_rate_hz else 0.0
+
+
+#: Formats without a length field: FFprobe's duration comes from timestamps, not from a header.
+_FORMATS_WITHOUT_LENGTH = frozenset({"mpegts", "mpeg", "ogg"})
 
 
 def reference_duration(report: TechnicalReport) -> tuple[float | None, str | None, bool]:
@@ -390,14 +398,35 @@ def reference_duration(report: TechnicalReport) -> tuple[float | None, str | Non
     The stream's own duration is used when the file gives one (from the stream, a stream tag or
     the container header, as the probe reports). The container duration is that of the longest
     stream in the file, so it is only used when the audio stream is the only one.
-    ``is_estimate`` is true when FFprobe derived the figure from the bitrate.
+
+    ``is_estimate`` is true when the file does not really declare the figure: FFprobe derived it
+    from the bitrate, or the format has no length field at all (MPEG-TS and MPEG-PS give the time
+    of the last timestamp found; Ogg the end of the last chain), so a difference from the decoded
+    length says nothing about the file's integrity.
+
+    Matroska/WebM give the end time of a track (its DURATION tag, and the segment duration),
+    which includes a start offset; the offset is taken off so that a stream whose audio starts
+    later than 0 is compared with its own length.
     """
     stream = report.audio_streams[0]
+    formats = set((report.container.format_name or "").split(","))
+    no_length_field = bool(formats & _FORMATS_WITHOUT_LENGTH)
+    matroska = bool(formats & {"matroska", "webm"})
+    seconds: float | None = None
+    source: str | None = None
+    estimate = False
     if stream.duration_seconds:
-        return stream.duration_seconds, "stream", stream.duration_is_estimate
-    if len(report.audio_streams) == 1 and not report.other_stream_types and report.container.duration_seconds:
-        return report.container.duration_seconds, "container", report.container.duration_is_estimate
-    return None, None, False
+        seconds, source, estimate = stream.duration_seconds, "stream", stream.duration_is_estimate
+        if matroska and stream.duration_source == "stream_tag" and (stream.start_time_seconds or 0) > 0:
+            seconds -= stream.start_time_seconds or 0
+    elif len(report.audio_streams) == 1 and not report.other_stream_types and report.container.duration_seconds:
+        seconds, source, estimate = report.container.duration_seconds, "container", report.container.duration_is_estimate
+        start = report.container.start_time_seconds or 0
+        if matroska and start > 0:
+            seconds -= start
+    if seconds is None or seconds <= 0:
+        return None, None, False
+    return seconds, source, estimate or no_length_field
 
 
 def decode_audio(
@@ -496,6 +525,8 @@ def decode_audio(
         reference_duration_source=ref_source,
         reference_is_estimate=ref_is_estimate,
         lossless=stream.compression == "lossless",
+        container_format=report.container.format_name,
+        source_sample_format=stream.decoder_sample_format,
     )
 
 
@@ -521,8 +552,11 @@ def integrity_issues(result: DecodeResult) -> tuple[list[Issue], list[Issue]]:
                 code="partial_final_frame",
                 message=(
                     f"The audio data ends with {present} byte(s) that do not form a whole sample frame "
-                    f"({frame} bytes); they carry no audio and were ignored. Wave64 files normally end like "
-                    "this because the data chunk is padded to 8 bytes."
+                    f"({frame} bytes); this incomplete frame was dropped."
+                    + (
+                        " Wave64 files normally end like this because the data chunk is padded to 8 bytes."
+                        if (result.container_format or "") == "w64" else ""
+                    )
                 ),
                 severity="info",
             )
@@ -579,11 +613,19 @@ def integrity_issues(result: DecodeResult) -> tuple[list[Issue], list[Issue]]:
     if bad_total:
         per_channel = ", ".join(f"ch {i + 1}: {n}" for i, n in enumerate(result.non_finite_samples) if n)
         first = result.first_non_finite_frame or 0
+        if (result.source_sample_format or "") in ("dbl", "dblp"):
+            # FFmpeg hands over 32-bit float, so a finite 64-bit value beyond ±3.4e38 arrives as infinity.
+            what = (
+                "are not finite after conversion to 32-bit float (NaN, infinity, or a value beyond ±3.4e38 in "
+                f"the 64-bit source; {per_channel})"
+            )
+        else:
+            what = f"are not finite numbers (NaN or infinity; {per_channel})"
         warnings.append(
             Issue(
                 code="non_finite_samples",
                 message=(
-                    f"{bad_total} sample(s) are not finite numbers (NaN or infinity; {per_channel}); the first is at "
+                    f"{bad_total} sample(s) {what}; the first is at "
                     f"frame {first} ({first / result.sample_rate_hz:.6f} s). They were replaced by 0.0 for the "
                     "waveform, the analysis and the playback proxy. The file itself is unchanged."
                 ),
@@ -613,13 +655,14 @@ def integrity_issues(result: DecodeResult) -> tuple[list[Issue], list[Issue]]:
         if abs(diff) > tolerance:
             where = "the stream's declared duration" if result.reference_duration_source == "stream" else "the container-reported duration"
             if result.reference_is_estimate:
+                where = "the stream duration FFprobe gives" if result.reference_duration_source == "stream" else "the file duration FFprobe gives"
                 warnings.append(
                     Issue(
                         code="duration_estimate_differs",
                         message=(
                             f"Decoded length ({result.decoded_duration_seconds:.3f} s) differs from {where} "
-                            f"({ref:.3f} s) by {diff:+.3f} s. FFprobe estimated that duration from the bitrate, "
-                            "so the decoded length is the reliable figure."
+                            f"({ref:.3f} s) by {diff:+.3f} s. The file does not declare that duration (FFprobe "
+                            "estimated it), so the decoded length is the reliable figure."
                         ),
                         severity="info",
                     )

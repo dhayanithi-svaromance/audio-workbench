@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import BinaryIO, Literal
 
@@ -76,6 +76,9 @@ class DataExtent:
     bytes_per_frame: int | None = None  # set only for uncompressed PCM
     sample_rate_hz: float | None = None
     avg_bytes_per_second: int | None = None  # WAVE header value; an average for compressed data
+    #: Bytes inside the RIFF chunk, after the declared audio data, that do not form valid chunks
+    #: (plain RIFF/RIFX WAVE only). Players read only the declared data, so these are ignored.
+    unchunked_bytes: int = 0
 
     @property
     def missing_bytes(self) -> int:
@@ -203,9 +206,50 @@ def _riff_wave(fh: BinaryIO, size: int, magic: bytes) -> HeaderFacts:
             else:
                 declared = chunk_size
             extent = _wave_extent("rf64" if is_rf64 else "wav", fmt, body, declared, size)
+            if not is_rf64 and declared is not None and not extent.missing_bytes:
+                riff_end = _riff_end(fh, endian, size)
+                if riff_end is not None:
+                    stray = _unchunked_after(fh, body + declared + (declared & 1), riff_end, endian)
+                    if stray:
+                        extent = replace(extent, unchunked_bytes=stray)
             return HeaderFacts(wave_format=fmt, data_extent=extent)
         pos = body + chunk_size + (chunk_size & 1)
     return HeaderFacts(wave_format=fmt)
+
+
+def _riff_end(fh: BinaryIO, endian: str, size: int) -> int | None:
+    """End of the RIFF chunk as its header declares it, limited to the file; None if not declared."""
+    fh.seek(4)
+    raw = fh.read(4)
+    if len(raw) < 4:
+        return None
+    riff_size = struct.unpack(endian + "I", raw)[0]
+    if riff_size in (0, _UNKNOWN_32):
+        return None
+    return min(size, 8 + riff_size)
+
+
+def _unchunked_after(fh: BinaryIO, pos: int, end: int, endian: str) -> int:
+    """Bytes in ``[pos, end)`` that do not form a sequence of valid chunks (0 when they all do).
+
+    A chunk is valid when its ID is printable ASCII and its body ends within ``end``. Chunks
+    that usually follow the audio (LIST, id3, bext, ...) are skipped; so is one pad byte.
+    """
+    for _ in range(MAX_CHUNKS):
+        if end - pos <= 1:
+            return 0
+        if end - pos < 8:
+            return end - pos
+        fh.seek(pos)
+        header = fh.read(8)
+        if len(header) < 8:
+            return 0
+        chunk_id = header[:4]
+        chunk_size = struct.unpack(endian + "I", header[4:])[0]
+        if not all(0x20 <= b <= 0x7E for b in chunk_id) or pos + 8 + chunk_size > end:
+            return end - pos
+        pos += 8 + chunk_size + (chunk_size & 1)
+    return 0
 
 
 def _wave64(fh: BinaryIO, size: int) -> HeaderFacts:

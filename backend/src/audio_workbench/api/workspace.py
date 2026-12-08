@@ -656,7 +656,10 @@ def spectrogram_envelope(
         warnings.append(
             Issue(
                 code="non_finite_samples",
-                message=f"{sum(result.non_finite_samples)} sample(s) in the file are NaN or infinity; they were analysed as 0.0.",
+                message=(
+                    f"{sum(result.non_finite_samples)} sample(s) are not finite after decoding to 32-bit float "
+                    "(NaN or infinity in the file, or a 64-bit value beyond ±3.4e38); they were analysed as 0.0."
+                ),
             )
         )
     if len(store.channels_used) > 1:

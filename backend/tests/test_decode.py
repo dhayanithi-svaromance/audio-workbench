@@ -433,3 +433,77 @@ def test_decoder_refuses_playlists_and_scripts_like_the_probe(tmp_path, media, n
     assert data.shape[0] == 0 and stats.returncode != 0
     assert all(str(target) not in m and str(tmp_path) not in m for m in stats.messages)
     assert len(" ".join(stats.messages)) < 2000  # the allow-list itself is not dumped into the message
+
+
+# ------------------------------------------------ durations that are not declared
+@pytest.mark.parametrize("ext,codec", [("mka", "flac"), ("mka", "pcm_s16le"), ("webm", "libopus")])
+def test_matroska_audio_starting_late_is_not_called_truncated(tmp_path, ext, codec):
+    """Matroska gives a track's end time; a stream that starts at 0.75 s is still complete."""
+    path = tmp_path / f"late.{ext}"
+    ffmpeg("-itsoffset", "0.75", "-f", "lavfi", "-i", "sine=440:r=48000:d=2", "-c:a", codec, str(path))
+    env = probe_file(path)
+    wf = compute_waveform(path, env, target_buckets=50)
+    assert "duration_mismatch" not in codes(wf), [w.message for w in wf.analysis.warnings]
+    assert wf.analysis.results.decoded_duration_seconds == pytest.approx(2.0, abs=0.03)
+
+
+def test_matroska_file_cut_short_is_still_flagged(tmp_path):
+    full = tmp_path / "full.mka"
+    ffmpeg("-f", "lavfi", "-i", "sine=440:r=48000:d=4", "-c:a", "pcm_s16le", str(full))
+    cut = tmp_path / "cut.mka"
+    data = full.read_bytes()
+    cut.write_bytes(data[: len(data) // 2])
+    env = probe_file(cut)
+    wf = compute_waveform(cut, env, target_buckets=50)
+    if env.analysis.results.audio_streams[0].duration_seconds:  # the length is declared in the header
+        assert "duration_mismatch" in codes(wf)
+
+
+@pytest.mark.parametrize("fmt,ext", [("mpegts", "ts"), ("ogg", "ogg")])
+def test_durations_from_timestamps_are_not_treated_as_declared(tmp_path, fmt, ext):
+    """MPEG-TS and Ogg have no length field: a difference is an estimate, never a 'header' claim."""
+    path = tmp_path / f"a.{ext}"
+    codec = "aac" if fmt == "mpegts" else "libvorbis"
+    ffmpeg("-f", "lavfi", "-i", "sine=440:r=48000:d=3", "-c:a", codec, "-f", fmt, str(path))
+    result = decode_audio(path, probe_file(path))
+    assert result.reference_is_estimate
+    wf = compute_waveform(path, probe_file(path), target_buckets=50)
+    assert "duration_mismatch" not in codes(wf)
+    for w in wf.analysis.warnings:
+        assert "header declares" not in w.message and "from the bitrate" not in w.message
+
+
+def test_chained_ogg_is_not_said_to_hold_more_than_its_header_declares(tmp_path):
+    a, b = tmp_path / "a.ogg", tmp_path / "b.ogg"
+    ffmpeg("-f", "lavfi", "-i", "sine=440:r=44100:d=2", "-c:a", "libvorbis", str(a))
+    ffmpeg("-f", "lavfi", "-i", "sine=660:r=44100:d=3", "-c:a", "libvorbis", str(b))
+    chained = tmp_path / "chained.ogg"
+    chained.write_bytes(a.read_bytes() + b.read_bytes())
+    wf = compute_waveform(chained, probe_file(chained), target_buckets=50)
+    assert "duration_mismatch" not in codes(wf)
+
+
+# --------------------------------------------------- what an odd ending means
+def test_wav_cut_inside_a_frame_is_not_told_it_ends_normally(tmp_path):
+    full = tmp_path / "full.wav"
+    ffmpeg("-f", "lavfi", "-i", "sine=440:r=44100:d=1", "-ac", "2", "-c:a", "pcm_s24le", str(full))
+    cut = tmp_path / "cut.wav"
+    cut.write_bytes(full.read_bytes()[:-1003])  # 1003 is not a multiple of the 6-byte frame
+    wf = compute_waveform(cut, probe_file(cut), target_buckets=50)
+    for w in wf.analysis.warnings:
+        assert "Wave64" not in w.message and "normally end" not in w.message and "carry no audio" not in w.message
+
+
+def test_64_bit_float_beyond_32_bit_range_is_not_called_nan_or_infinity(tmp_path):
+    import struct
+    x = np.full(4800, 0.25)
+    x[100] = 1e300  # finite in the file, but beyond what 32-bit float can hold
+    fmt = struct.pack("<HHIIHH", 3, 1, 48000, 48000 * 8, 8, 64)
+    data = x.astype("<f8").tobytes()
+    body = b"WAVE" + b"fmt " + struct.pack("<I", 16) + fmt + b"data" + struct.pack("<I", len(data)) + data
+    path = tmp_path / "f64.wav"
+    path.write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body)
+    wf = compute_waveform(path, probe_file(path), target_buckets=16)
+    warning = next(w for w in wf.analysis.warnings if w.code == "non_finite_samples")
+    assert "beyond ±3.4e38" in warning.message and "64-bit" in warning.message
+    assert "are not finite numbers (NaN or infinity;" not in warning.message
