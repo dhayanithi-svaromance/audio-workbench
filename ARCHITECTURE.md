@@ -48,7 +48,7 @@ Audio Workbench has one analysis core and several clients. Analysis logic lives 
 | `export.py` | CSV and JSON for scan reports; guards CSV cells against being run as spreadsheet formulas. |
 | `hashing.py` | Streaming SHA-256. |
 | `maths.py` | Ratio/cents, frame↔second conversion, dBFS. |
-| `cli.py` | `audio-workbench probe | scan | serve`. |
+| `cli.py` | The `audio-workbench` command and its `probe`, `scan` and `serve` subcommands. |
 | `api/` | FastAPI app (`app.py`) and the session workspace (`workspace.py`), which owns the opened copies, their caches and the jobs that fill them. |
 
 ## How a file flows through the system
@@ -63,7 +63,7 @@ Audio Workbench has one analysis core and several clients. Analysis logic lives 
 
 ## Background jobs, the decode cache and the spectrogram
 
-**Jobs** ([ADR 0007](docs/adr/0007-background-jobs.md)). Decoding, encoding the proxy and computing a spectrogram run on a small pool of worker threads inside the service; there is no broker and no database. A client asks for a product with `POST /api/files/{id}/jobs`. The answer is either "it exists" or the job that is making it, and an identical request returns the same job. Requests for results never wait: without the product they answer `409`, or `422` with the error of the job that failed. Clients poll for progress; the UI does so every 250 ms. Cancelling sets a flag that the job checks between blocks of work and kills the FFmpeg process the job is waiting on. Asking again after a failure or a cancel starts a new job. The newest request runs first. Jobs are held in memory and do not survive a restart. The CLI does not use the queue: `scan` has its own bounded thread pool (`--jobs`).
+**Jobs** ([ADR 0007](docs/adr/0007-background-jobs.md)). Decoding, encoding the proxy and computing a spectrogram run on a small pool of worker threads inside the service; there is no broker and no database. A client asks for a product (the decode cache, the playback proxy, or the spectrogram for one window size and channel) with `POST /api/files/{id}/jobs`. The answer is either "it exists" or the job that is making it, and an identical request returns the same job. Requests for results never wait: without the product they answer `409`, or `422` with the error of the job that failed. Clients poll for progress; the UI does so every 250 ms. Cancelling sets a flag that the job checks between blocks of work and kills the FFmpeg process the job is waiting on. Asking again after a failure or a cancel starts a new job. The newest request runs first. Jobs are held in memory and do not survive a restart. The CLI does not use the queue: `scan` has its own bounded thread pool (`--jobs`).
 
 **Decode cache** ([ADR 0008](docs/adr/0008-decode-once-cache.md)). One decode per opened file feeds the waveform, the spectrogram and the proxy, so they cannot disagree about the samples. The cache costs 4 bytes per sample per channel on disk. It is written under a temporary name and renamed when complete, checked against a free-space floor (`AWB_MIN_FREE_MB`) and a size limit (`AWB_MAX_PCM_MB`), and deleted when the file is closed or the service stops. A workspace left behind by a service that was killed is removed at the next start.
 

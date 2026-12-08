@@ -8,7 +8,7 @@ A spectrogram for inspection must be trustworthy at every zoom: a click that las
 
 ## Decision
 
-**Transform.** Short-time Fourier transform with a periodic Hann window of `n_fft` samples and a hop of `n_fft / 4`. Frame `k` is centred on sample `k × hop + hop / 2` and stands for samples `[k × hop, (k + 1) × hop)`, so the frames tile the file without gaps and the frame count is `ceil(frames / hop)`. The signal is extended with zeros at both ends; the number of affected frames is reported. The transform is computed in double precision.
+**Transform.** Short-time Fourier transform with a periodic Hann window of `n_fft` samples and a hop of `n_fft / 4`. Frame `k` is centred on sample `k × hop + hop / 2` and stands for samples `[k × hop, (k + 1) × hop)`, so the frames tile the file without gaps and the frame count is `ceil(decoded_frames / hop)`, where `decoded_frames` is the number of decoded sample frames. The signal is extended with zeros at both ends; the number of affected frames is reported. The transform is computed in double precision.
 
 **Level.** `P = c × |X|² × 16 / n_fft²`, with `c = 1/4` for the DC and Nyquist bins. A sine at digital full scale whose frequency falls on a bin reads 0 dBFS; between bins it reads up to 1.42 dB lower (Hann scalloping). Noise is not calibrated per hertz: its reading depends on the window's noise bandwidth, which is reported.
 
@@ -24,8 +24,8 @@ A spectrogram for inspection must be trustworthy at every zoom: a click that las
 
 ## Consequences
 
-- Ten minutes of stereo audio take well under a second to analyse on a laptop, and tiles are served in a few milliseconds from the stored pyramid.
-- Disk use is about `1.33 × (frames / hop) × (n_fft / 2 + 1)` bytes, which is close to 2.7 bytes per sample frame whatever the window size: roughly 77 MB for ten minutes at 48 kHz.
+- Measured on the development machine for this release, while it was also running other work: the default spectrogram (2048-sample window) of ten minutes of 48 kHz stereo took 1.1 s of wall time and 3.5 s of CPU time spread over 4 threads, and a 1,600 × 400 tile was served from the stored pyramid in about 4 ms.
+- Disk use is about `1.33 × (decoded_frames / hop) × (n_fft / 2 + 1)` bytes, which is close to 2.7 bytes per sample frame whatever the window size. For ten minutes at 48 kHz it measured 76.8 MB.
 - Max-pooling makes dense material look louder when zoomed out than an averaged display would. This is the intended trade: nothing is hidden. An averaging mode can be added later as a separate, labelled display.
 - The colour map is matplotlib's "magma" (CC0), sampled into a small table in the UI.
 - NumPy's FFT is used. A faster FFT library was measured and rejected for now: the gain did not justify another 80 MB dependency.

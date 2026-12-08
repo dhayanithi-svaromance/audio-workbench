@@ -207,7 +207,7 @@ In these routes `{id}` is the `file_id` returned by `POST /api/files`: a random 
 | `POST /api/files/{id}/jobs` | Make sure a product exists; see [Jobs](#jobs). |
 | `GET /api/jobs`, `GET /api/jobs/{job_id}`, `POST /api/jobs/{job_id}/cancel` | See [Jobs](#jobs). |
 | `GET /api/files/{id}/waveform` | A `waveform_peaks` envelope. Needs the decode. |
-| `GET /api/files/{id}/spectrogram` | A `spectrogram` envelope. Needs that spectrogram. |
+| `GET /api/files/{id}/spectrogram?n_fft=&channel=` | A `spectrogram` envelope for that window size and channel (defaults as for the job). Needs that spectrogram. |
 | `GET /api/files/{id}/spectrogram/tile` | Level codes; see [Spectrogram tiles](#spectrogram-tiles). |
 | `GET /api/files/{id}/original` | The stored copy's bytes. Byte ranges are supported. |
 | `GET /api/files/{id}/proxy` | The playback proxy (FLAC). Byte ranges are supported. |
@@ -224,7 +224,7 @@ In these routes `{id}` is the `file_id` returned by `POST /api/files`: a random 
 
 ### Jobs
 
-Decoding, encoding the proxy and computing a spectrogram run as background jobs. Design and reasons: [ADR 0007](adr/0007-background-jobs.md).
+Decoding, encoding the proxy and computing a spectrogram run as background jobs. Each job makes one *product* of the opened file: the decode cache, the playback proxy, or the spectrogram for one window size and channel. Design and reasons: [ADR 0007](adr/0007-background-jobs.md).
 
 `POST /api/files/{id}/jobs` takes `{"kind": "decode" | "proxy" | "spectrogram", "params": {}}`. For `spectrogram`, `params` may hold `n_fft` and `channel`; the other kinds take none. It answers:
 
@@ -248,7 +248,7 @@ A job object:
 
 `GET /api/jobs` returns `{"revision": n, "jobs": […]}`. With `since=<revision>` it returns only jobs changed after that revision; with `file_id=` only that file's. `POST /api/jobs/{job_id}/cancel` returns the job: a queued job is cancelled at once, a running one stops at its next check, a finished one is unchanged.
 
-Jobs live in memory. The last 200 finished jobs are kept; a closed file's jobs are dropped; nothing survives a restart of the service.
+Jobs live in memory. The last 200 finished jobs are kept. Closing a file cancels its jobs and drops the ones that have already finished; a job that was still running at that moment stays in the list, as `cancelled`, until it is pushed out by newer jobs. Nothing survives a restart of the service.
 
 ### Waveform requests
 

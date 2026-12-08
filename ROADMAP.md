@@ -38,7 +38,7 @@ Ongoing alongside the phases, not a Phase 0 gate:
 | FFprobe technical report | ✅ | Container, codec, profile, rate, channels, bit depth, bitrate, duration, tags, artwork |
 | File integrity and metadata checks | ✅ | Extension vs. content, declared vs. present audio data (WAV, RF64, Wave64, AIFF), full-decode check, SHA-256. Formats without a declared length cannot reveal every truncation; each report says which |
 | Waveform | ✅ | True per-channel min/max at every zoom, down to single samples, read from one decode per file |
-| Playback and region selection | ✅ | Play, seek, select, loop selection, keyboard control. No playback above 8 channels |
+| Playback and region selection | ✅ | Play, seek, select, loop selection, keyboard control. No playback above 8 channels. Audible playback and keyboard control have not been checked in a browser yet ([TEST_PLAN.md](TEST_PLAN.md)) |
 | Folder scan | 🟡 | CLI only (`scan`, recursive by opt-in). Not in the web UI |
 | CSV / JSON export | 🟡 | Batch CSV and JSON from the CLI; per-file JSON from the UI. No batch export in the UI |
 | Duplicate detection | 🟡 | Exact duplicates by SHA-256. Audio fingerprinting not started |
