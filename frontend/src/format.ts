@@ -59,6 +59,35 @@ export function decimalsForSpan(seconds: number): number {
   return Math.min(9, Math.max(3, 2 - Math.floor(Math.log10(seconds))));
 }
 
+/** Files shorter than this get extra decimals wherever their length or a position in them is shown. */
+const SHORT_FILE_SECONDS = 0.01;
+
+/**
+ * Decimal places for showing a file's duration and positions inside it: the usual
+ * three (milliseconds), or more for a file shorter than 10 ms, so that a file of one
+ * sample (about 23 microseconds at 44.1 kHz) does not read as "0:00.000", the same
+ * text as a file with no audio at all.
+ */
+export function decimalsForDuration(seconds: number | null | undefined): number {
+  if (seconds == null || !(seconds > 0) || !(seconds < SHORT_FILE_SECONDS)) return 3;
+  return decimalsForSpan(seconds);
+}
+
+/**
+ * A short length of time in the unit that reads best, to three significant
+ * digits: "11.61 ms", "22.7 µs", "0.5 ns". Used for the time one waveform column
+ * covers, which is below a hundredth of a millisecond at very high sample rates.
+ */
+export function formatInterval(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return MISSING;
+  if (seconds === 0) return "0 ms";
+  const ms = seconds * 1000;
+  if (ms >= 0.995) return `${ms.toFixed(2)} ms`;
+  const us = seconds * 1e6;
+  if (us >= 0.9995) return `${Number(us.toPrecision(3))} µs`;
+  return `${Number((seconds * 1e9).toPrecision(3))} ns`;
+}
+
 /** Seconds as a plain decimal number with exactly `decimals` places, e.g. "7.498123". */
 export function formatSeconds(seconds: number, decimals = 3): string {
   const text = seconds.toFixed(Math.min(9, Math.max(0, decimals)));

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { WaveformPeaks } from "../api";
-import { formatTime } from "../format";
+import { decimalsForDuration, formatTime } from "../format";
 import {
   bucketRange,
   clamp,
@@ -438,6 +438,8 @@ export function Waveform({ peaks, duration, view, selection, player, onSelect, o
     }
   };
 
+  // A file shorter than 10 ms needs more decimals for its positions to be told apart.
+  const timeDecimals = decimalsForDuration(duration);
   return (
     <div ref={frameRef} className="waveform-frame" style={{ height: height + 2 }}>
       <canvas
@@ -448,9 +450,9 @@ export function Waveform({ peaks, duration, view, selection, player, onSelect, o
         role="slider"
         aria-label="Waveform and playhead. Arrow keys move the playhead, Page Up and Page Down move it further, Home and End jump to the start and end, Space plays or pauses, plus and minus zoom, Escape clears the selection."
         aria-valuemin={0}
-        aria-valuemax={Number(duration.toFixed(3))}
-        aria-valuenow={Number(clamp(ariaTime, 0, duration).toFixed(3))}
-        aria-valuetext={`${formatTime(clamp(ariaTime, 0, duration))} of ${formatTime(duration)}`}
+        aria-valuemax={Number(duration.toFixed(timeDecimals))}
+        aria-valuenow={Number(clamp(ariaTime, 0, duration).toFixed(timeDecimals))}
+        aria-valuetext={`${formatTime(clamp(ariaTime, 0, duration), timeDecimals)} of ${formatTime(duration, timeDecimals)}`}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}

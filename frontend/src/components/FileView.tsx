@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { getWaveform, type Envelope, type OpenedFile, type WaveformPeaks } from "../api";
 import { formatBitrate, formatBytesShort, formatChannels, formatCount, formatSampleRate, formatTime, MISSING } from "../format";
+import { decimalsForDuration, formatInterval } from "../format";
 import { durationSummary, type DecodeState } from "../summary";
 import { fullView, type Selection, type View } from "../timeline";
 import { usePlayer } from "../usePlayer";
@@ -109,7 +110,7 @@ export function FileView({ file, tab, active = true }: Props) {
           </div>
           <div>
             <dt>{durationCell.label}</dt>
-            <dd>{formatTime(durationCell.seconds)}</dd>
+            <dd>{formatTime(durationCell.seconds, decimalsForDuration(durationCell.seconds))}</dd>
           </div>
           <div>
             <dt>Size</dt>
@@ -170,8 +171,7 @@ export function FileView({ file, tab, active = true }: Props) {
             )}
             <p className="muted small">
               {file.playback.note} Waveform resolution: one column of data per{" "}
-              {formatCount(peaks.samples_per_bucket, "sample")} ({((peaks.samples_per_bucket / peaks.sample_rate_hz) * 1000).toFixed(2)}{" "}
-              ms); each column shows the true minimum and maximum sample. Ctrl + scroll zooms, Shift + scroll pans; on a
+              {formatCount(peaks.samples_per_bucket, "sample")} ({formatInterval(peaks.samples_per_bucket / peaks.sample_rate_hz)}); each column shows the true minimum and maximum sample. Ctrl + scroll zooms, Shift + scroll pans; on a
               touch screen, two fingers pan and zoom. The view follows the playhead during playback unless you have
               scrolled away from it or zoomed in closer than a quarter of a second.
             </p>

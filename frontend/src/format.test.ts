@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  decimalsForDuration,
   decimalsForSpan,
+  formatInterval,
   formatBitrate,
   formatBytes,
   formatBytesShort,
@@ -109,6 +111,32 @@ describe("precision for short spans", () => {
     expect(formatSeconds(selection.start, decimals)).toBe("7.498123");
     expect(formatSeconds(selection.end, decimals)).toBe("7.498583");
     expect(formatTime(selection.end - selection.start, decimals)).toBe("0:00.000460");
+  });
+  it("gives a file shorter than 10 ms enough decimals that its length does not read as zero", () => {
+    // The reported case: one frame at 44.1 kHz showed "0:00.000", like a file with no samples.
+    const oneSample = 1 / 44100;
+    expect(decimalsForDuration(oneSample)).toBe(7);
+    expect(formatTime(oneSample, decimalsForDuration(oneSample))).toBe("0:00.0000227");
+    expect(formatTime(1 / 768000, decimalsForDuration(1 / 768000))).toBe("0:00.00000130");
+    expect(formatTime(0.002, decimalsForDuration(0.002))).toBe("0:00.00200");
+    // Ordinary files keep milliseconds, and nothing to measure keeps the default.
+    expect(decimalsForDuration(0.01)).toBe(3);
+    expect(decimalsForDuration(20)).toBe(3);
+    expect(decimalsForDuration(0)).toBe(3);
+    expect(decimalsForDuration(null)).toBe(3);
+    expect(decimalsForDuration(Number.NaN)).toBe(3);
+  });
+  it("prints the time one waveform column covers in a unit that does not round it to zero", () => {
+    expect(formatInterval(512 / 44100)).toBe("11.61 ms");
+    expect(formatInterval(0.001)).toBe("1.00 ms");
+    expect(formatInterval(1 / 44100)).toBe("22.7 µs");
+    // The reported case: one sample at 768 kHz showed "(0.00 ms)".
+    expect(formatInterval(1 / 768000)).toBe("1.3 µs");
+    expect(formatInterval(16 / 44100)).toBe("363 µs");
+    expect(formatInterval(1 / 2e9)).toBe("0.5 ns");
+    expect(formatInterval(0)).toBe("0 ms");
+    expect(formatInterval(null)).toBe(MISSING);
+    expect(formatInterval(Number.NaN)).toBe(MISSING);
   });
   it("formats plain seconds without a negative zero", () => {
     expect(formatSeconds(2)).toBe("2.000");
