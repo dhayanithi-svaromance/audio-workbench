@@ -1,7 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import { decimalsForSpan, formatSeconds, formatTime } from "../format";
 import { canLoop, MIN_LOOP_SECONDS } from "../playback";
-import { editSelectionEdge, type SelectionEdge } from "../selectionEdit";
+import {
+  commitSelectionDrafts,
+  NOT_EDITING,
+  revertDraft,
+  typeDraft,
+  type DraftMessage,
+  type SelectionDrafts,
+  type SelectionEdge,
+  type SelectionEditing,
+} from "../selectionEdit";
 import type { Selection } from "../timeline";
 
 interface Props {
@@ -12,50 +21,36 @@ interface Props {
   onChange: (selection: Selection | null) => void;
 }
 
-type Message = { kind: "error" | "note"; text: string } | null;
+export interface SelectionFieldsViewProps {
+  selection: Selection | null;
+  duration: number;
+  loop: boolean;
+  /** What is typed in each field and not applied yet. */
+  drafts: SelectionDrafts;
+  message: DraftMessage | null;
+  /** A keystroke in a field. */
+  onType: (edge: SelectionEdge, text: string) => void;
+  /** Enter was pressed in a field, or the field was left. */
+  onCommit: (edge: SelectionEdge) => void;
+  /** Escape was pressed in a field. */
+  onRevert: (edge: SelectionEdge) => void;
+  onClear: () => void;
+}
 
-/**
- * Start/End fields for the selection. What is typed stays in the field as typed
- * until it is committed with Enter or by leaving the field; Escape puts the current
- * value back. A value that cannot be applied is reported next to the fields and the
- * selection is left alone.
- */
-export function SelectionFields({ selection, duration, loop, onChange }: Props) {
-  const [drafts, setDrafts] = useState<Record<SelectionEdge, string | null>>({ start: null, end: null });
-  const [message, setMessage] = useState<Message>(null);
+/** The fields as drawn. Holds no state: typing only reports the text, and only Enter or leaving a field commits. */
+export function SelectionFieldsView({
+  selection,
+  duration,
+  loop,
+  drafts,
+  message,
+  onType,
+  onCommit,
+  onRevert,
+  onClear,
+}: SelectionFieldsViewProps) {
   const decimals = selection ? decimalsForSpan(selection.end - selection.start) : 3;
-
-  // A selection changed elsewhere (dragged, cleared) replaces whatever was half-typed
-  // and makes any message about the previous edit out of date.
-  const ownChange = useRef(false);
-  useEffect(() => {
-    setDrafts({ start: null, end: null });
-    if (!ownChange.current) setMessage(null);
-    ownChange.current = false;
-  }, [selection]);
-
   const shown = (edge: SelectionEdge) => drafts[edge] ?? (selection ? formatSeconds(selection[edge], decimals) : "");
-
-  const revert = (edge: SelectionEdge) => {
-    setDrafts((d) => ({ ...d, [edge]: null }));
-    setMessage(null);
-  };
-
-  const commit = (edge: SelectionEdge) => {
-    const draft = drafts[edge];
-    if (draft === null) return;
-    const result = editSelectionEdge(selection, edge, draft, duration);
-    if (result.status === "invalid") {
-      setMessage({ kind: "error", text: result.message });
-      return;
-    }
-    setDrafts((d) => ({ ...d, [edge]: null }));
-    setMessage(result.status === "ok" && result.note ? { kind: "note", text: result.note } : null);
-    if (result.status === "ok") {
-      ownChange.current = true;
-      onChange(result.selection);
-    }
-  };
 
   const field = (edge: SelectionEdge, label: string) => (
     <label>
@@ -68,16 +63,16 @@ export function SelectionFields({ selection, duration, loop, onChange }: Props) 
         step={10 ** -decimals}
         value={shown(edge)}
         placeholder="—"
-        aria-invalid={drafts[edge] !== null && message?.kind === "error" ? true : undefined}
-        onChange={(e) => setDrafts((d) => ({ ...d, [edge]: e.target.value }))}
-        onBlur={() => commit(edge)}
+        aria-invalid={message?.kind === "error" && message.edge === edge ? true : undefined}
+        onChange={(e) => onType(edge, e.target.value)}
+        onBlur={() => onCommit(edge)}
         onKeyDown={(e) => {
           if (e.key === "Enter") {
             e.preventDefault();
-            commit(edge);
+            onCommit(edge);
           } else if (e.key === "Escape") {
             e.preventDefault();
-            revert(edge);
+            onRevert(edge);
           }
         }}
       />
@@ -93,15 +88,7 @@ export function SelectionFields({ selection, duration, loop, onChange }: Props) 
       <span className="muted">
         {selection ? `Length ${formatTime(length, decimals)}` : "Drag on the waveform to select a region."}
       </span>
-      <button
-        type="button"
-        className="button"
-        disabled={!selection}
-        onClick={() => {
-          setMessage(null);
-          onChange(null);
-        }}
-      >
+      <button type="button" className="button" disabled={!selection} onClick={onClear}>
         Clear
       </button>
       {message && (
@@ -118,5 +105,54 @@ export function SelectionFields({ selection, duration, loop, onChange }: Props) 
         </span>
       )}
     </div>
+  );
+}
+
+/**
+ * Start/End fields for the selection. What is typed stays in the field as typed
+ * until it is committed with Enter or by leaving the field; Escape puts the current
+ * value back. A value that cannot be applied is reported next to the fields, stays
+ * in its field, and is tried again when the other field is committed (see
+ * commitSelectionDrafts), so typing Start and then End gives the region typed.
+ */
+export function SelectionFields({ selection, duration, loop, onChange }: Props) {
+  const [editing, setEditing] = useState<SelectionEditing>(NOT_EDITING);
+
+  // A selection changed elsewhere (dragged, cleared) replaces whatever was half-typed
+  // and makes any message about the previous edit out of date. A change these fields
+  // made themselves keeps what is still typed (a refused value and its error).
+  const committed = useRef<Selection | null>(null);
+  useEffect(() => {
+    const own = committed.current;
+    committed.current = null;
+    if (own && selection && own.start === selection.start && own.end === selection.end) return;
+    setEditing(NOT_EDITING);
+  }, [selection]);
+
+  const commit = (edge: SelectionEdge) => {
+    if (editing.drafts[edge] === null) return;
+    const result = commitSelectionDrafts(selection, editing.drafts, edge, duration);
+    setEditing({ drafts: result.drafts, message: result.message });
+    if (result.selection !== selection) {
+      committed.current = result.selection;
+      onChange(result.selection);
+    }
+  };
+
+  return (
+    <SelectionFieldsView
+      selection={selection}
+      duration={duration}
+      loop={loop}
+      drafts={editing.drafts}
+      message={editing.message}
+      onType={(edge, text) => setEditing((current) => typeDraft(current, edge, text))}
+      onCommit={commit}
+      onRevert={(edge) => setEditing((current) => revertDraft(current, edge))}
+      onClear={() => {
+        setEditing(NOT_EDITING);
+        onChange(null);
+      }}
+    />
   );
 }

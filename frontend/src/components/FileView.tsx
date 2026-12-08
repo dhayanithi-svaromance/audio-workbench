@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { getSpectrogramInfo, getWaveform, type Envelope, type OpenedFile, type SpectrogramInfo, type WaveformPeaks } from "../api";
-import { formatBitrate, formatBytesShort, formatChannels, formatCount, formatSampleRate, formatTime, MISSING } from "../format";
+import { formatBitrate, formatBytesShort, formatChannels, formatCount, formatDuration, formatSampleRate, MISSING } from "../format";
 import { defaultNFft, formatFrequency } from "../spectrogram";
-import { durationSummary, type DecodeState } from "../summary";
+import { durationSummary, playableUrl, type DecodeState } from "../summary";
 import { fullView, type Selection, type View } from "../timeline";
 import { useEnsured } from "../useEnsured";
 import { usePlayer } from "../usePlayer";
@@ -113,7 +113,7 @@ export function FileView({ file, tab, active = true }: Props) {
   const proxy = useEnsured(file.file_id, "proxy", NO_PARAMS, hasSamples && needsProxy);
   const playable = playback.kind === "original" || (playback.kind === "decoded_proxy" && (playback.ready || proxy.ready));
   // Audio is only requested for a file with decoded samples, and only while its view is shown.
-  const player = usePlayer(active && hasSamples && playable ? playback.url : null, selection, loop);
+  const player = usePlayer(playableUrl(active, hasSamples && playable, playback.url ?? ""), selection, loop);
 
   // ------------------------------------------------------------- spectrogram
   const [chosen, setChosen] = useState<SpectrogramSettings | null>(null);
@@ -195,7 +195,7 @@ export function FileView({ file, tab, active = true }: Props) {
           </div>
           <div>
             <dt>{durationCell.label}</dt>
-            <dd>{formatTime(durationCell.seconds)}</dd>
+            <dd>{formatDuration(durationCell.seconds)}</dd>
           </div>
           <div>
             <dt>Size</dt>

@@ -18,8 +18,11 @@ export type BoundaryAction =
   /** The playhead reached the selection end: pause there. */
   | { kind: "stop"; seekTo: number };
 
+/** Allowance for binary rounding: 0.15 - 0.1 is a hair under 0.05, and is still a 50 ms selection. */
+const LENGTH_TOLERANCE_SECONDS = 1e-9;
+
 export function canLoop(selection: Selection | null): boolean {
-  return selection !== null && selection.end - selection.start >= MIN_LOOP_SECONDS;
+  return selection !== null && selection.end - selection.start >= MIN_LOOP_SECONDS - LENGTH_TOLERANCE_SECONDS;
 }
 
 /**

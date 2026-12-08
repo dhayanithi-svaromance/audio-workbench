@@ -130,14 +130,20 @@ export function revealTime(view: View, time: number, duration: number, margin = 
 
 /**
  * Keep the playhead on screen during playback: when it leaves a view it was
- * visible in, the view pages along. If the user has scrolled away from the
+ * visible in, the view pages along, in either direction with the playhead `margin`
+ * (a fraction of the span) in from the left edge. If the user has scrolled away from the
  * playhead (it was not visible before) the view is left alone, and very close
  * zooms do not follow at all (the page would turn many times a second).
  */
-export function followPlayhead(view: View, previousTime: number, time: number, duration: number): View {
-  if (view.end - view.start < MIN_FOLLOW_SPAN_SECONDS) return view;
+export function followPlayhead(view: View, previousTime: number, time: number, duration: number, margin = 0.1): View {
+  const span = view.end - view.start;
+  if (span < MIN_FOLLOW_SPAN_SECONDS) return view;
   if (!isTimeVisible(view, previousTime)) return view;
-  return revealTime(view, time, duration);
+  // Playback always runs forwards. A playhead that jumped back (a loop restart) is
+  // therefore placed near the left edge, like one that ran off the right edge, so the
+  // view shows what is about to be played and does not have to turn again at once.
+  if (duration > 0 && Number.isFinite(time) && time < view.start) return panTo(time - margin * span, span, duration);
+  return revealTime(view, time, duration, margin);
 }
 
 const WHEEL_LINE_PX = 100 / 3;
@@ -234,9 +240,15 @@ interface NiceStep {
   exponent: number;
 }
 
+/** Finest tick spacing: 10^-9 s, the finest time formatTime can print. */
+const MIN_TICK_EXPONENT = -9;
+
 function niceStep(spanSeconds: number, maxTicks: number): NiceStep | null {
   const raw = spanSeconds / Math.max(1, maxTicks);
   if (!(raw > 0) || !Number.isFinite(raw)) return null;
+  // Never finer than a label can say: a finer grid would print the same text on
+  // neighbouring ticks. (Only a file whose header declares a rate near 1 GHz gets here.)
+  if (raw <= Math.pow(10, MIN_TICK_EXPONENT)) return { mantissa: 1, exponent: MIN_TICK_EXPONENT };
   let exponent = Math.floor(Math.log10(raw));
   // Guard against log10 landing one decade off for values very close to a power of ten.
   if (Math.pow(10, exponent) > raw) exponent -= 1;

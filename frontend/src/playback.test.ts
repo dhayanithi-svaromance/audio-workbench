@@ -59,6 +59,18 @@ describe("selection end", () => {
     expect(canLoop({ start: 0, end: MIN_LOOP_SECONDS })).toBe(true);
     expect(canLoop(null)).toBe(false);
   });
+
+  it("loops a selection of exactly the minimum length, whatever binary rounding does to the subtraction", () => {
+    // 0.15 - 0.1 and 1.15 - 1.1 are both a hair under 0.05 in floating point.
+    expect(0.15 - 0.1).toBeLessThan(MIN_LOOP_SECONDS);
+    expect(canLoop({ start: 0.1, end: 0.15 })).toBe(true);
+    expect(canLoop({ start: 1.1, end: 1.15 })).toBe(true);
+    expect(canLoop({ start: 0.5, end: 0.55 })).toBe(true);
+    expect(selectionBoundary(0.14, 0.151, { start: 0.1, end: 0.15 }, true)).toEqual({ kind: "loop", seekTo: 0.1 });
+    // Clearly shorter is still refused.
+    expect(canLoop({ start: 0.1, end: 0.1499 })).toBe(false);
+    expect(canLoop({ start: 1.1, end: 1.149 })).toBe(false);
+  });
 });
 
 describe("where Play starts", () => {

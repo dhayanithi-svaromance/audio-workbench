@@ -256,16 +256,64 @@ export function onServiceUnreachable(listener: () => void): () => void {
   return () => unreachableListeners.delete(listener);
 }
 
-/** fetch() that reports an unreachable service in plain words instead of "Failed to fetch". */
-export async function request(input: string, init?: RequestInit): Promise<Response> {
+const HEALTH_PATH = "/api/health";
+/** How long the follow-up health check may take after a request failed. */
+const PROBE_TIMEOUT_MS = 3_000;
+
+/** A request failed although the service answers: said in words that do not blame the service. */
+export const FILE_NOT_SENT_MESSAGE =
+  "The file could not be sent to the local service, which is running. The browser may have been unable to read it: " +
+  "check that it is a file and not a folder, and that it was not moved or changed after you chose it.";
+export const REQUEST_NOT_COMPLETED_MESSAGE = "The local service is running, but this request did not complete. Try again.";
+
+const notHeldListeners = new Set<() => void>();
+
+/**
+ * Be told whenever the service answers 404 for a file: it no longer holds a file
+ * this page lists (closed from another tab, or the service was restarted). Returns
+ * an unsubscribe function.
+ */
+export function onFileNotHeld(listener: () => void): () => void {
+  notHeldListeners.add(listener);
+  return () => notHeldListeners.delete(listener);
+}
+
+/** Whether the service answers a health check right now. */
+async function serviceAnswers(): Promise<boolean> {
+  const controller = new AbortController();
+  const giveUp = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
   try {
-    return await fetch(input, init);
+    return (await fetch(HEALTH_PATH, { signal: controller.signal })).ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(giveUp);
+  }
+}
+
+/**
+ * fetch() that reports a failure in plain words instead of "Failed to fetch".
+ *
+ * A rejected fetch does not by itself mean the service is gone: the browser also
+ * rejects when it cannot read the file being sent (a folder, or a file moved or
+ * changed after it was chosen). So the service is asked whether it is there before
+ * anything is said about it; only if that fails too is it reported as unreachable.
+ */
+export async function request(input: string, init?: RequestInit): Promise<Response> {
+  let response: Response;
+  try {
+    response = await fetch(input, init);
   } catch (err) {
-    // An aborted request is the caller's own doing; everything else here is a network failure.
+    // An aborted request is the caller's own doing.
     if (init?.signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) throw err;
+    if (input !== HEALTH_PATH && (await serviceAnswers())) {
+      throw new ApiError(init?.body != null ? FILE_NOT_SENT_MESSAGE : REQUEST_NOT_COMPLETED_MESSAGE, 0);
+    }
     unreachableListeners.forEach((listener) => listener());
     throw new ServiceUnreachableError();
   }
+  if (response.status === 404 && input.startsWith("/api/files/")) notHeldListeners.forEach((listener) => listener());
+  return response;
 }
 
 export async function getHealth(signal?: AbortSignal): Promise<Health> {

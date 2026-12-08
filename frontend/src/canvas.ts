@@ -1,13 +1,15 @@
 import { useEffect, useLayoutEffect, useState, type RefObject } from "react";
 
+import { watchColourScheme } from "./colourScheme";
+
 /** Changes whenever the OS colour scheme flips, so canvases repaint in the new palette. */
 export function useColourSchemeKey(): number {
   const [key, setKey] = useState(0);
   useEffect(() => {
-    const query = window.matchMedia("(prefers-color-scheme: dark)");
-    const bump = () => setKey((k) => k + 1);
-    query.addEventListener("change", bump);
-    return () => query.removeEventListener("change", bump);
+    return watchColourScheme(
+      (query) => window.matchMedia(query),
+      () => setKey((k) => k + 1),
+    );
   }, []);
   return key;
 }

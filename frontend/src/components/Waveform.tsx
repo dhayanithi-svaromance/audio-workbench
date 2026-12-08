@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getWaveform, type WaveformPeaks } from "../api";
 import { prepareCanvas, useColourSchemeKey, useContentWidth, useDevicePixelRatio } from "../canvas";
-import { formatTime } from "../format";
+import { decimalsForDuration, formatDuration, formatTime } from "../format";
 import {
   bucketRange,
   clamp,
@@ -19,6 +19,7 @@ import {
 import type { Player } from "../usePlayer";
 import { useTimelineGestures, type TimelineLive, type ViewUpdate } from "../useTimelineGestures";
 import { chooseWaveform, detailRequest, servesView, type DetailRequest } from "../waveformDetail";
+import { waveformKeyAction } from "../waveformKeys";
 
 export type { ViewUpdate };
 
@@ -375,41 +376,24 @@ export function Waveform({
   });
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
-    // Leave browser and system shortcuts alone (Ctrl +/- page zoom, Alt + Left to go back, ...).
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
-    const span = view.end - view.start;
-    const step = (span / 50) * (e.shiftKey ? 5 : 1);
-    const page = span / 5;
-    const seekTo = (time: number) => {
-      const target = clamp(time, 0, duration);
-      seek(target);
-      onViewChange((v) => revealTime(v, target, duration));
-    };
-    const zoom = (factor: number) => onViewChange((v) => zoomView(v, factor, zoomAnchor(v, player.getTime()), duration));
-    const now = player.getTime();
-    const handlers: Record<string, () => void> = {
-      ArrowLeft: () => seekTo(now - step),
-      ArrowDown: () => seekTo(now - step),
-      ArrowRight: () => seekTo(now + step),
-      ArrowUp: () => seekTo(now + step),
-      PageDown: () => seekTo(now - page),
-      PageUp: () => seekTo(now + page),
-      Home: () => seekTo(0),
-      End: () => seekTo(duration),
-      " ": player.toggle,
-      Enter: player.toggle,
-      "+": () => zoom(1.5),
-      "=": () => zoom(1.5),
-      "-": () => zoom(1 / 1.5),
-      Escape: () => onSelect(null),
-    };
-    const handler = handlers[e.key];
-    if (handler) {
-      e.preventDefault();
-      handler();
+    // Which keys do what, and which are left to the browser, is decided in waveformKeys.ts.
+    const action = waveformKeyAction(e, view, duration, player.getTime());
+    if (!action) return;
+    e.preventDefault();
+    if (action.kind === "seek") {
+      seek(action.time);
+      onViewChange((v) => revealTime(v, action.time, duration));
+    } else if (action.kind === "toggle") {
+      player.toggle();
+    } else if (action.kind === "zoom") {
+      onViewChange((v) => zoomView(v, action.factor, zoomAnchor(v, player.getTime()), duration));
+    } else {
+      onSelect(null);
     }
   };
 
+  // A file shorter than 10 ms needs more decimals for its positions to be told apart.
+  const timeDecimals = decimalsForDuration(duration);
   return (
     <div ref={frameRef} className="waveform-frame" style={{ height: height + 2 }}>
       <canvas
@@ -420,9 +404,9 @@ export function Waveform({
         role="slider"
         aria-label="Waveform and playhead. Arrow keys move the playhead, Page Up and Page Down move it further, Home and End jump to the start and end, Space plays or pauses, plus and minus zoom, Escape clears the selection."
         aria-valuemin={0}
-        aria-valuemax={Number(duration.toFixed(3))}
-        aria-valuenow={Number(clamp(ariaTime, 0, duration).toFixed(3))}
-        aria-valuetext={`${formatTime(clamp(ariaTime, 0, duration))} of ${formatTime(duration)}`}
+        aria-valuemax={Number(duration.toFixed(timeDecimals))}
+        aria-valuenow={Number(clamp(ariaTime, 0, duration).toFixed(timeDecimals))}
+        aria-valuetext={`${formatDuration(clamp(ariaTime, 0, duration), duration)} of ${formatDuration(duration)}`}
         {...handlers}
         onDoubleClick={() => onSelect(null)}
         onKeyDown={onKeyDown}

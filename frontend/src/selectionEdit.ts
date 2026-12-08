@@ -65,3 +65,89 @@ export function editSelectionEdge(
   }
   return { status: "ok", selection: { start: base.start, end: value }, ...(note ? { note } : {}) };
 }
+
+/** What is typed in each field and not yet applied; null when the field shows the selection itself. */
+export type SelectionDrafts = Record<SelectionEdge, string | null>;
+
+export const NO_DRAFTS: SelectionDrafts = { start: null, end: null };
+
+/** A message about one field: why its value was refused, or how it was limited. */
+export interface DraftMessage {
+  kind: "error" | "note";
+  edge: SelectionEdge;
+  text: string;
+}
+
+export interface DraftCommit {
+  /** The selection afterwards: the very same object when nothing was applied. */
+  selection: Selection | null;
+  /** What is still typed and not applied. A refused value stays in its field. */
+  drafts: SelectionDrafts;
+  message: DraftMessage | null;
+}
+
+/**
+ * Commit what is typed in the `edge` field (Enter, or leaving the field).
+ *
+ * A refused value stays in its field as typed. When the other field still holds a
+ * value that was refused earlier, it is tried again against the new selection: a
+ * Start of 9 refused against an End of 8 is applied once End becomes 12, so typing
+ * Start and then End gives the region that was typed. If it still cannot be applied
+ * it stays in its field with its error, so the page never shows a region the user
+ * did not type without saying so.
+ */
+export function commitSelectionDrafts(
+  selection: Selection | null,
+  drafts: SelectionDrafts,
+  edge: SelectionEdge,
+  duration: number,
+): DraftCommit {
+  if (drafts[edge] === null) return { selection, drafts, message: null };
+  const other: SelectionEdge = edge === "start" ? "end" : "start";
+  const remaining: SelectionDrafts = { ...drafts };
+  let current = selection;
+  let note: DraftMessage | null = null;
+
+  /** Apply one field's draft to `current`; returns the reason when it is refused. */
+  const apply = (which: SelectionEdge): string | null => {
+    const result = editSelectionEdge(current, which, remaining[which] ?? "", duration);
+    if (result.status === "invalid") return result.message;
+    remaining[which] = null;
+    if (result.status === "ok") {
+      current = result.selection;
+      if (result.note && note === null) note = { kind: "note", edge: which, text: result.note };
+    }
+    return null;
+  };
+
+  const refused = apply(edge);
+  if (refused !== null) return { selection, drafts, message: { kind: "error", edge, text: refused } };
+  if (remaining[other] !== null) {
+    const stillRefused = apply(other);
+    if (stillRefused !== null) {
+      return { selection: current, drafts: remaining, message: { kind: "error", edge: other, text: stillRefused } };
+    }
+  }
+  return { selection: current, drafts: remaining, message: note };
+}
+
+/** What the Start/End fields hold beyond the selection itself. */
+export interface SelectionEditing {
+  drafts: SelectionDrafts;
+  message: DraftMessage | null;
+}
+
+export const NOT_EDITING: SelectionEditing = { drafts: NO_DRAFTS, message: null };
+
+/** A keystroke: the text stays in its field. The selection is not involved until the field is committed. */
+export function typeDraft(editing: SelectionEditing, edge: SelectionEdge, text: string): SelectionEditing {
+  return { ...editing, drafts: { ...editing.drafts, [edge]: text } };
+}
+
+/** Escape: the field shows the selection again; a message about the other field stays. */
+export function revertDraft(editing: SelectionEditing, edge: SelectionEdge): SelectionEditing {
+  return {
+    drafts: { ...editing.drafts, [edge]: null },
+    message: editing.message && editing.message.edge !== edge ? editing.message : null,
+  };
+}

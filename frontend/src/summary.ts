@@ -13,6 +13,15 @@ export interface DurationSummary {
   seconds: number | null;
 }
 
+/**
+ * The audio address to load for a file's view, or null to load nothing. Audio is
+ * only requested for a file with decoded samples (a file with none has nothing to
+ * play, and its proxy would be an empty decode), and only while its view is shown.
+ */
+export function playableUrl(active: boolean, hasSamples: boolean, url: string): string | null {
+  return active && hasSamples ? url : null;
+}
+
 export function durationSummary(
   decode: DecodeState,
   decodedSeconds: number | null,

@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import type { Envelope, OpenedFile, TechnicalReport, WaveformPeaks } from "../api";
-import { formatBitrate, formatBytes, formatChannels, formatCount, formatSampleRate, formatTime, MISSING } from "../format";
+import { decimalsForDuration, formatBitrate, formatBytes, formatChannels, formatCount, formatSampleRate, formatTime, MISSING } from "../format";
 import { technicalReportExport, toReportJson } from "../reportExport";
 import type { DecodeState } from "../summary";
 import { Issues } from "./Issues";
@@ -26,7 +26,10 @@ function Table({ caption, children }: { caption: string; children: ReactNode }) 
 }
 
 function seconds(value: number | null): string {
-  return value == null ? MISSING : `${formatTime(value)} (${value.toFixed(6)} s)`;
+  if (value == null) return MISSING;
+  // Enough decimals that a file of a few samples does not read as "0:00.000 (0.000000 s)".
+  const decimals = decimalsForDuration(value);
+  return `${formatTime(value, decimals)} (${value.toFixed(Math.max(6, decimals))} s)`;
 }
 
 export function bitDepthText(stream: TechnicalReport["audio_streams"][number]): string {

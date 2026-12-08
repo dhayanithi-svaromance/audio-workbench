@@ -28,7 +28,11 @@ export interface Ensured {
  */
 export function useEnsured(fileId: string, kind: JobKind, params: Record<string, unknown>, enabled: boolean): Ensured {
   const key = JSON.stringify(params);
-  const [state, setState] = useState<{ step: Step; key: string }>({ step: { status: "idle" }, key });
+  // Wanted work is shown as under way from the first paint, before the request has gone out.
+  const [state, setState] = useState<{ step: Step; key: string }>(() => ({
+    step: enabled ? { status: "working", job: null } : { status: "idle" },
+    key,
+  }));
   const [attempt, setAttempt] = useState(0);
   const jobRef = useRef<Job | null>(null);
 
