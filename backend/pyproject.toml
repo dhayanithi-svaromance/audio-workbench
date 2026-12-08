@@ -1,17 +1,40 @@
 [project]
 name = "audio-workbench"
 version = "0.1.0"
-description = "Local-first audio inspection, analysis, cleanup and research workbench (core engine, CLI and local API)."
+description = "Local-first audio inspection workbench: technical report, integrity checks, waveform peaks, folder scan with CSV/JSON export, CLI and local API."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Dhayanithi A" }]
+keywords = ["audio", "ffmpeg", "ffprobe", "inspection", "metadata", "waveform", "integrity", "local-first"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Sound/Audio",
+    "Topic :: Multimedia :: Sound/Audio :: Analysis",
+]
 dependencies = [
     "numpy>=1.26",
     "pydantic>=2.6",
     "fastapi>=0.115",
     "uvicorn>=0.30",
 ]
+
+[project.urls]
+Homepage = "https://github.com/dhayanithi-svaromance/audio-workbench"
+Repository = "https://github.com/dhayanithi-svaromance/audio-workbench"
+Issues = "https://github.com/dhayanithi-svaromance/audio-workbench/issues"
 
 [project.scripts]
 audio-workbench = "audio_workbench.cli:main"
@@ -23,7 +46,7 @@ dev = [
 ]
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]

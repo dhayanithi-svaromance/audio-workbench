@@ -20,6 +20,7 @@ from audio_workbench.decode import (
 from audio_workbench.hashing import sha256_file
 from audio_workbench.probe import probe_file
 from conftest import ffmpeg
+from wavefiles import fmt_extensible, riff_wave
 from wavutil import as_float, write_wav
 
 
@@ -401,3 +402,34 @@ def test_messages_use_the_display_name_not_the_stored_path(tmp_path, media):
     for _ in iter_decoded_chunks(media["truncated_flac"], stats=stats, label="my take.flac"):
         pass
     assert all(str(media["truncated_flac"].parent) not in m for m in stats.messages)
+
+
+def test_decoder_uses_the_probes_correction_for_misread_wav_headers(tmp_path):
+    """24 valid bits in 32-bit integers: FFmpeg 6 takes the header for float and decodes noise."""
+    rng = np.random.default_rng(7)
+    samples = (rng.integers(-(2**23), 2**23, size=(4800, 2), dtype=np.int64) << 8).astype("<i4")
+    path = tmp_path / "ext24in32.wav"
+    path.write_bytes(riff_wave(fmt_extensible(2, 48000, 32, 24, mask=3), samples.tobytes()))
+    env = probe_file(path)
+    stream = env.analysis.results.audio_streams[0]
+    assert stream.decoder_override == "pcm_s32le"
+    data, stats = decode_all(path, stream_index=stream.index, decoder_override=stream.decoder_override)
+    assert np.array_equal(data, (samples.astype(np.float64) / 2**31).astype(np.float32))
+    wf = compute_waveform(path, env, target_buckets=50)
+    assert wf.analysis.results.decoded_frames == 4800 and "duration_mismatch" not in codes(wf)
+    assert max(wf.analysis.results.sample_peak) <= 1.0
+
+
+@pytest.mark.parametrize("name", ["list.m3u8", "script.ffconcat"])
+def test_decoder_refuses_playlists_and_scripts_like_the_probe(tmp_path, media, name):
+    """The decoder opens files with the same allow-list as the probe: nothing a file points to is read."""
+    target = media["mono_s16"]
+    path = tmp_path / name
+    if name.endswith("m3u8"):
+        path.write_text(f"#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:2,\n{target}\n#EXT-X-ENDLIST\n")
+    else:
+        path.write_text(f"ffconcat version 1.0\nfile '{target}'\n")
+    data, stats = decode_all(path)
+    assert data.shape[0] == 0 and stats.returncode != 0
+    assert all(str(target) not in m and str(tmp_path) not in m for m in stats.messages)
+    assert len(" ".join(stats.messages)) < 2000  # the allow-list itself is not dumped into the message

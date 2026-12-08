@@ -22,7 +22,7 @@ from typing import BinaryIO
 
 import numpy as np
 
-from .media import MediaToolError, find_tool, input_args, scrub_paths, tool_version
+from .media import MediaToolError, clean_tool_message, find_tool, safe_input_args, scrub_paths, tool_version
 from .schema import (
     Analysis,
     ChannelPeaks,
@@ -140,7 +140,7 @@ def _clean_message(line: str) -> tuple[str | None, str]:
     match = _LEVEL_RE.search(line)
     level = match.group(1) if match else None
     text = _LEVEL_RE.sub("", line, count=1) if match else line
-    return level, _ADDRESS_RE.sub("", text).strip()
+    return level, clean_tool_message(_ADDRESS_RE.sub("", text)).strip()
 
 
 def iter_decoded_chunks(
@@ -167,7 +167,9 @@ def iter_decoded_chunks(
         find_tool("ffmpeg"),
         "-nostdin", "-hide_banner", "-nostats",
         "-loglevel", "level+verbose",
-        *input_args(path, decoder_override=decoder_override),
+        # Per-input options go before the input. The override comes from the probe, never from user input.
+        *(["-c:a", decoder_override] if decoder_override else []),
+        *safe_input_args(path),
         "-map", stream_map,
         "-vn", "-sn", "-dn",
         "-map_metadata", "-1", "-fflags", "+bitexact",
@@ -379,18 +381,20 @@ class DecodeResult:
         return self.decoded_frames / self.sample_rate_hz if self.sample_rate_hz else 0.0
 
 
-def reference_duration(report: TechnicalReport) -> tuple[float | None, str | None]:
-    """The duration the decoded stream should be compared with, and where it came from.
+def reference_duration(report: TechnicalReport) -> tuple[float | None, str | None, bool]:
+    """The duration the decoded stream should be compared with: ``(seconds, source, is_estimate)``.
 
-    The stream's own duration is used when the container gives one. The container duration is the
-    longest stream in the file, so it is only used when the audio stream is the only one.
+    The stream's own duration is used when the file gives one (from the stream, a stream tag or
+    the container header, as the probe reports). The container duration is that of the longest
+    stream in the file, so it is only used when the audio stream is the only one.
+    ``is_estimate`` is true when FFprobe derived the figure from the bitrate.
     """
     stream = report.audio_streams[0]
     if stream.duration_seconds:
-        return stream.duration_seconds, "stream"
+        return stream.duration_seconds, "stream", stream.duration_is_estimate
     if len(report.audio_streams) == 1 and not report.other_stream_types and report.container.duration_seconds:
-        return report.container.duration_seconds, "container"
-    return None, None
+        return report.container.duration_seconds, "container", report.container.duration_is_estimate
+    return None, None, False
 
 
 def decode_audio(
@@ -423,8 +427,7 @@ def decode_audio(
             f"{MAX_DECODE_CHANNELS}, so it cannot be decoded here.",
             "too_many_channels",
         )
-    ref_seconds, ref_source = reference_duration(report)
-    ref_is_estimate = bool(getattr(report.container, "duration_is_estimate", False))
+    ref_seconds, ref_source, ref_is_estimate = reference_duration(report)
     expected_frames = int(round(ref_seconds * stream.sample_rate_hz)) if ref_seconds and stream.sample_rate_hz else None
 
     stats = DecodeStats()
@@ -435,7 +438,7 @@ def decode_audio(
 
     for chunk in iter_decoded_chunks(
         path, stats=stats, stream_index=stream.index,
-        decoder_override=getattr(stream, "decoder_override", None),
+        decoder_override=stream.decoder_override,
         label=technical.source.file_name, should_cancel=should_cancel,
         on_process=on_process, timeout_seconds=timeout_seconds,
     ):

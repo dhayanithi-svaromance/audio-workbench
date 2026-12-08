@@ -1,89 +1,275 @@
-"""Command-line interface: ``audio-workbench probe | scan | serve``."""
+"""Command-line interface: ``audio-workbench probe | scan | serve``.
+
+Exit status
+-----------
+``probe``: 0 when the file was read and no error-level finding was made; 1 when the
+file could not be read or an error was found (no audio stream, truncated data,
+undecodable audio with ``--deep``); 2 for a usage error.
+
+``scan``: 0 when the scan ran to the end and every requested report was written
+(per-file errors are in the report and the summary line, not in the exit status);
+1 when the scan could not run or a report could not be written; 2 for a usage error,
+including an output path that would overwrite a file; 130 when interrupted (the files
+finished so far are still written).
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
+import signal
 import sys
+import threading
 from pathlib import Path
+from typing import Any
 
 from . import __version__
-from .decode import compute_waveform
+from .decode import DecodeError, compute_waveform
 from .export import scan_to_csv, scan_to_json, write_text
-from .media import MediaToolError
+from .media import MediaToolError, display_text
 from .probe import ProbeError, probe_file
-from .scan import ScanRecord, scan_folder
+from .scan import DEFAULT_EXTENSIONS, MAX_JOBS, ScanError, ScanRecord, ScanReport, _wanted, default_jobs, scan_folder
+
+EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_INTERRUPTED = 0, 1, 2, 130
+
+# C0/C1 control characters, DEL, the Unicode bidirectional overrides and isolates (which can
+# make text read differently from what it is), and lone surrogates.
+_UNSAFE_FOR_TERMINAL = re.compile("[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
+
+
+def term_safe(text: object) -> str:
+    """Text that is safe to print: nothing in it can move the cursor, recolour or clear the screen.
+
+    Unsafe characters are shown as visible escapes (``\\x1b``, ``\\n``, ``\\u202e``); the data
+    in JSON and CSV reports keeps the exact text.
+    """
+
+    def show(match: re.Match[str]) -> str:
+        code = ord(match.group())
+        return {"\n": "\\n", "\r": "\\r", "\t": "\\t"}.get(match.group()) or (
+            f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"
+        )
+
+    return _UNSAFE_FOR_TERMINAL.sub(show, display_text(str(text)))
+
+
+def _err(message: str) -> None:
+    print(f"error: {term_safe(message)}", file=sys.stderr)
+
+
+# --------------------------------------------------------------------------- #
+# probe
+# --------------------------------------------------------------------------- #
 
 
 def _cmd_probe(args: argparse.Namespace) -> int:
     path = Path(args.file)
     try:
         env = probe_file(path, compute_hash=not args.no_hash)
-        out: dict = {"technical": env.model_dump(mode="json")}
-        if args.deep:
-            wf = compute_waveform(path, env, target_buckets=16)
-            res = wf.analysis.results
-            out["decode_check"] = {
-                "decoded_frames": res.decoded_frames,
-                "decoded_duration_seconds": res.decoded_duration_seconds,
-                "container_duration_seconds": res.container_duration_seconds,
-                "warnings": [w.model_dump() for w in wf.analysis.warnings],
-                "errors": [e.model_dump() for e in wf.analysis.errors],
-            }
-    except (ProbeError, FileNotFoundError, MediaToolError) as exc:
-        print(f"error: {path.name}: {exc}", file=sys.stderr)
-        return 1
+    except (ProbeError, OSError, MediaToolError) as exc:
+        reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+        _err(f"{path.name}: {reason}")
+        return EXIT_FAILED
+
+    # The documented result envelope is the top-level object; the decode check is added to it.
+    out: dict[str, Any] = env.model_dump(mode="json")
+    failed = bool(env.analysis.errors)
+    if args.deep:
+        out["decode_check"] = None
+        if not env.analysis.results.audio_streams:
+            out["decode_check_skipped"] = "There is no audio stream to decode."
+        else:
+            try:
+                wf = compute_waveform(path, env, target_buckets=16)
+            except (DecodeError, MediaToolError, OSError) as exc:
+                reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+                out["decode_check_skipped"] = f"The decode check could not run: {reason}"
+                failed = True
+            else:
+                # Everything except the peak arrays: engine, versions, method, limitations and findings.
+                out["decode_check"] = wf.analysis.model_dump(mode="json", exclude={"results": {"peaks"}})
+                failed = failed or bool(wf.analysis.errors)
     if args.json:
         print(json.dumps(out, indent=2, ensure_ascii=False))
     else:
         _print_human(out)
-    return 0
+    return EXIT_FAILED if failed else EXIT_OK
 
 
-def _print_human(out: dict) -> None:
-    env = out["technical"]
-    rep = env["analysis"]["results"]
+def _value(value: object, unit: str = "") -> str:
+    return "unknown" if value is None else f"{value}{unit}"
+
+
+def _print_issue(issue: dict[str, Any]) -> None:
+    print(f"[{issue['severity']}] {issue['code']}: {term_safe(issue['message'])}")
+
+
+def _print_human(out: dict[str, Any]) -> None:
+    analysis = out["analysis"]
+    rep = analysis["results"]
     c = rep["container"]
-    print(f"File:       {rep['file_name']}  ({rep['size_bytes']:,} bytes)")
-    if env["source"]["sha256"]:
-        print(f"SHA-256:    {env['source']['sha256']}")
-    print(f"Container:  {c['format_name']}  ({c['format_long_name']}, probe score {c['probe_score']})")
-    print(f"Duration:   {c['duration_seconds']} s (container)")
+    print(f"File:       {term_safe(rep['file_name'])}  ({rep['size_bytes']:,} bytes)")
+    if out["source"]["sha256"]:
+        print(f"SHA-256:    {out['source']['sha256']}")
+    print(
+        f"Container:  {term_safe(c['format_name'])}  ({term_safe(c['format_long_name'])}, "
+        f"probe score {c['probe_score']})"
+    )
+    if c["duration_seconds"] is None:
+        print("Duration:   unknown (the container does not report one)")
+    else:
+        label = "container, ESTIMATED by FFprobe from the bitrate" if c.get("duration_is_estimate") else "container"
+        print(f"Duration:   {c['duration_seconds']} s ({label})")
     for s in rep["audio_streams"]:
-        depth = f"{s['stored_bit_depth']}-bit {s['stored_sample_type']}" if s["stored_bit_depth"] else "n/a"
+        if s["stored_bit_depth"]:
+            depth = f"{s['stored_bit_depth']}-bit {s['stored_sample_type'] or ''}".strip()
+            valid = s.get("valid_bits_per_sample")
+            if valid and valid != s["stored_bit_depth"]:
+                depth += f" ({valid} valid bits)"
+        else:
+            depth = "n/a"
+        if s["bitrate_bps"] is None:
+            bitrate = "unknown"
+        else:
+            source = {
+                "stream": "declared by the stream",
+                "container": "whole file",
+                "measured": "measured from packet sizes",
+            }.get(s["bitrate_source"], s["bitrate_source"])
+            bitrate = f"{s['bitrate_bps']} bps ({source})"
+            nominal = s.get("nominal_bitrate_bps")
+            if nominal and nominal != s["bitrate_bps"]:
+                bitrate += f"; header declares {nominal} bps (nominal)"
         print(
-            f"Stream {s['index']}:   {s['codec_name']} [{s['compression']}]  {s['sample_rate_hz']} Hz  "
-            f"{s['channels']} ch ({s['channel_layout'] or 'layout not declared'})  bit depth: {depth}  "
-            f"bitrate: {s['bitrate_bps'] or 'n/a'} bps ({s['bitrate_source']})"
+            f"Stream {s['index']}:   {term_safe(s['codec_name'])} [{s['compression']}]  "
+            f"{_value(s['sample_rate_hz'], ' Hz')}  {_value(s['channels'], ' ch')} "
+            f"({term_safe(s['channel_layout'] or 'layout not declared')})  bit depth: {depth}  bitrate: {bitrate}"
         )
-        if s["bit_depth_note"]:
-            print(f"            note: {s['bit_depth_note']}")
+        if s.get("duration_seconds") is not None and s["duration_seconds"] != c["duration_seconds"]:
+            source = {"stream": "stream", "stream_tag": "stream tag", "header": "header"}.get(
+                s.get("duration_source") or "", "stream"
+            )
+            estimate = ", ESTIMATED" if s.get("duration_is_estimate") else ""
+            print(f"            stream duration: {s['duration_seconds']} s ({source}{estimate})")
+        if s.get("decoder_override"):
+            print(f"            decoder override: {term_safe(s['decoder_override'])}")
+        for note in (s["bit_depth_note"], s.get("bitrate_note")):
+            if note:
+                print(f"            note: {term_safe(note)}")
     ext = rep["extension_check"]
-    print(f"Extension:  {ext['extension'] or '(none)'} -> {ext['status']}")
+    print(f"Extension:  {term_safe(ext['extension'] or '(none)')} -> {ext['status']}")
     if rep["artwork"]:
         print(f"Artwork:    {len(rep['artwork'])} embedded image(s)")
     for k, v in rep["tags"].items():
-        print(f"Tag:        {k} = {v}")
-    for issue in env["analysis"]["warnings"] + env["analysis"]["errors"]:
-        print(f"[{issue['severity']}] {issue['code']}: {issue['message']}")
-    if "decode_check" in out:
-        d = out["decode_check"]
+        print(f"Tag:        {term_safe(k)} = {term_safe(v)}")
+    for issue in analysis["warnings"] + analysis["errors"]:
+        _print_issue(issue)
+    check = out.get("decode_check")
+    if check:
+        d = check["results"]
         print(f"Decoded:    {d['decoded_frames']:,} frames = {d['decoded_duration_seconds']:.6f} s")
-        for issue in d["warnings"] + d["errors"]:
-            print(f"[{issue['severity']}] {issue['code']}: {issue['message']}")
+        for issue in check["warnings"] + check["errors"]:
+            _print_issue(issue)
+    elif out.get("decode_check_skipped"):
+        print(f"Decoded:    not checked. {term_safe(out['decode_check_skipped'])}")
+
+
+# --------------------------------------------------------------------------- #
+# scan
+# --------------------------------------------------------------------------- #
+
+
+def _inside(path: Path, folder: Path) -> bool:
+    try:
+        path.relative_to(folder)
+    except ValueError:
+        return False
+    return True
+
+
+def _would_be_scanned(target: Path, root: Path, *, recursive: bool, all_files: bool) -> bool:
+    """True when ``target`` is an existing entry that this scan reads as input."""
+    if not _inside(target, root) or target == root:
+        return False
+    relative = target.relative_to(root)
+    if len(relative.parts) > 1 and not recursive:
+        return False
+    if any(part.startswith(".") for part in relative.parts):
+        return False
+    return _wanted(target, all_files)
+
+
+def _check_output(label: str, value: str, root: Path, args: argparse.Namespace) -> tuple[Path | None, str | None]:
+    """Validate one report path before any work is done. Returns (path, problem)."""
+    target = Path(value)
+    name = target.name or value
+    try:
+        resolved = target.resolve()
+        parent = resolved.parent
+        if resolved.is_dir():
+            return None, f"{label}: '{name}' is a folder, not a file"
+        if not parent.is_dir():
+            return None, f"{label}: the folder for '{name}' does not exist"
+        exists = resolved.exists() or target.is_symlink()
+        if exists and _would_be_scanned(resolved, root, recursive=args.recursive, all_files=args.all_files):
+            return None, (
+                f"{label}: '{name}' is one of the files this scan reads. Source files are never overwritten; "
+                "choose another name for the report"
+            )
+        if resolved.suffix.lower() in DEFAULT_EXTENSIONS:
+            return None, (
+                f"{label}: '{resolved.name}' has a media file extension. Reports are never written over media "
+                "files; use a name ending in .csv or .json"
+            )
+        if exists and not args.force:
+            return None, f"{label}: '{name}' already exists. Use --force to replace it, or choose another name"
+        if not os.access(parent, os.W_OK | os.X_OK):
+            return None, f"{label}: no permission to write in the folder for '{name}'"
+    except OSError as exc:
+        return None, f"{label}: cannot use '{name}': {exc.strerror or type(exc).__name__}"
+    return resolved, None
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
     root = Path(args.folder)
     if not root.is_dir():
-        print(f"error: not a folder: {root.name}", file=sys.stderr)
-        return 2
+        _err(f"not a folder: {root.name or args.folder}")
+        return EXIT_USAGE
+    root = root.resolve()
+
+    outputs: dict[str, Path] = {}
+    for label, value in (("--csv", args.csv), ("--json", args.json)):
+        if value:
+            target, problem = _check_output(label, value, root, args)
+            if problem or target is None:
+                _err(problem or f"{label}: cannot use this path")
+                return EXIT_USAGE
+            outputs[label] = target
+    if len(outputs) == 2 and outputs["--csv"] == outputs["--json"]:
+        _err("--csv and --json name the same file")
+        return EXIT_USAGE
 
     def progress(i: int, rec: ScanRecord) -> None:
         if not args.quiet:
             mark = "ok " if rec.status == "ok" else "ERR"
-            print(f"[{i + 1}] {mark} {rec.relative_path}" + (f"  ({rec.error})" if rec.error else ""), file=sys.stderr)
+            detail = f"  ({term_safe(rec.error)})" if rec.error else ""
+            print(f"[{i + 1}] {mark} {term_safe(rec.relative_path)}{detail}", file=sys.stderr)
 
+    # Ctrl-C asks the scan to stop and keeps what is finished; a second Ctrl-C aborts outright.
+    interrupted = threading.Event()
+    previous_handler = None
+
+    def on_interrupt(signum: int, frame: object) -> None:
+        if interrupted.is_set():
+            raise KeyboardInterrupt
+        interrupted.set()
+        print("\ninterrupted: stopping; the files finished so far are kept (press Ctrl-C again to abort)",
+              file=sys.stderr)
+
+    if threading.current_thread() is threading.main_thread():
+        previous_handler = signal.signal(signal.SIGINT, on_interrupt)
     try:
         report = scan_folder(
             root,
@@ -92,39 +278,128 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             deep=args.deep,
             all_files=args.all_files,
             on_record=progress,
+            should_cancel=interrupted.is_set,
+            jobs=args.jobs,
         )
-    except MediaToolError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    if args.csv:
-        write_text(Path(args.csv), scan_to_csv(report))
-    if args.json:
-        write_text(Path(args.json), scan_to_json(report))
+    except (MediaToolError, ScanError) as exc:
+        _err(str(exc))
+        return EXIT_FAILED
+    finally:
+        if previous_handler is not None:
+            signal.signal(signal.SIGINT, previous_handler)
+
+    write_failed = _write_reports(report, outputs, force=args.force)
     s = report.summary
+    extras = []
+    if s.skipped_by_extension_count:
+        extras.append(f"{s.skipped_by_extension_count} skipped (not a known media extension; use --all-files)")
+    if s.skipped_hidden_count:
+        extras.append(f"{s.skipped_hidden_count} hidden skipped")
+    if s.unreadable_folder_count:
+        extras.append(f"{s.unreadable_folder_count} folder(s) could not be read")
     print(
         f"{s.file_count} file(s): {s.ok_count} ok, {s.error_count} error(s); "
-        f"total {s.total_duration_seconds:.1f} s; {len(s.duplicate_groups)} duplicate group(s)",
+        f"total {s.total_duration_seconds:.1f} s; {len(s.duplicate_groups)} duplicate group(s)"
+        + "".join(f"; {e}" for e in extras)
+        + ("; INTERRUPTED, the report is partial" if report.cancelled else ""),
         file=sys.stderr,
     )
-    if not args.csv and not args.json:
+    if not outputs:
         print(scan_to_json(report))
-    return 0
+    if report.cancelled:
+        return EXIT_INTERRUPTED
+    return EXIT_FAILED if write_failed else EXIT_OK
+
+
+def _write_reports(report: ScanReport, outputs: dict[str, Path], *, force: bool) -> bool:
+    """Write the requested reports; returns True when one could not be written."""
+    failed = False
+    for label, target in outputs.items():
+        text = scan_to_csv(report) if label == "--csv" else scan_to_json(report)
+        try:
+            write_text(target, text, overwrite=force)
+        except OSError as exc:
+            failed = True
+            reason = "the file already exists" if isinstance(exc, FileExistsError) else (exc.strerror or type(exc).__name__)
+            _err(f"could not write '{target.name}': {reason}")
+    if failed:
+        # The scan is finished and must not be thrown away with it: hand the result over on stdout.
+        print("The report follows on standard output so that the finished scan is not lost.", file=sys.stderr)
+        print(scan_to_json(report))
+    return failed
+
+
+def _jobs(value: str) -> int:
+    try:
+        jobs = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a whole number") from None
+    if not 1 <= jobs <= MAX_JOBS:
+        raise argparse.ArgumentTypeError(f"must be between 1 and {MAX_JOBS}")
+    return jobs
+
+
+# --------------------------------------------------------------------------- #
+# serve
+# --------------------------------------------------------------------------- #
+
+
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+#: Seconds the service waits for open requests when asked to stop; analysis jobs are cancelled.
+GRACEFUL_SHUTDOWN_SECONDS = 2
+#: Python hands the interpreter from thread to thread at this interval. The default (5 ms) lets a
+#: busy analysis thread delay every HTTP answer by several times that; 0.5 ms keeps the UI responsive.
+SERVE_SWITCH_INTERVAL_SECONDS = 0.0005
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
+    import signal
+
     import uvicorn
 
     from .api.app import create_app
 
-    if args.host not in ("127.0.0.1", "localhost", "::1"):
+    try:
+        app = create_app(max_upload_mb=args.max_upload_mb)
+    except ValueError as exc:  # a limit from the command line or the environment that makes no sense
+        _err(str(exc))
+        return EXIT_USAGE
+    if args.host not in LOOPBACK_HOSTS:
         print(
             "warning: binding to a non-loopback address is not supported. The API has no authentication, "
             "and requests whose Host header is not a loopback name are rejected.",
             file=sys.stderr,
         )
-    print(f"Audio Workbench {__version__} -> http://{args.host}:{args.port}", file=sys.stderr)
-    uvicorn.run(create_app(max_upload_mb=args.max_upload_mb), host=args.host, port=args.port, log_level="warning")
-    return 0
+    host = f"[{args.host}]" if ":" in args.host else args.host
+    print(f"Audio Workbench {__version__} -> http://{host}:{args.port}", file=sys.stderr)
+    if not app.state.ui_available:
+        print(
+            "note: the web UI has not been built, so only the API is served. To build it: "
+            "cd frontend && npm ci && npm run build",
+            file=sys.stderr,
+        )
+    sys.setswitchinterval(SERVE_SWITCH_INTERVAL_SECONDS)
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app, host=args.host, port=args.port, log_level="warning",
+            timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_SECONDS,
+        )
+    )
+    if hasattr(signal, "SIGHUP"):
+        # The terminal was closed: stop the same way as Ctrl-C, so the session workspace is removed.
+        signal.signal(signal.SIGHUP, lambda *_: setattr(server, "should_exit", True))
+    server.run()
+    return EXIT_OK if server.started else EXIT_FAILED
+
+
+def _port(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a port number: {text!r}") from None
+    if not 1 <= value <= 65535:
+        raise argparse.ArgumentTypeError("the port must be between 1 and 65535")
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -132,35 +407,78 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
-    pr = sub.add_parser("probe", help="Technical report for one file (read-only).")
+    pr = sub.add_parser(
+        "probe",
+        help="Technical report for one file (read-only).",
+        epilog="Exit status: 0 no error found; 1 the file could not be read or an error-level finding was made "
+        "(no audio stream, truncated data, undecodable audio); 2 usage error.",
+    )
     pr.add_argument("file")
-    pr.add_argument("--json", action="store_true", help="Print the full result envelope as JSON.")
+    pr.add_argument("--json", action="store_true",
+                    help="Print the result envelope as JSON (with --deep, plus a 'decode_check' object).")
     pr.add_argument("--deep", action="store_true", help="Also decode the whole stream to check integrity.")
     pr.add_argument("--no-hash", action="store_true", help="Skip SHA-256.")
     pr.set_defaults(func=_cmd_probe)
 
-    sc = sub.add_parser("scan", help="Technical table for a folder (one file at a time).")
+    sc = sub.add_parser(
+        "scan",
+        help="Technical table for a folder (source files are never modified).",
+        epilog="Exit status: 0 the scan finished and the reports were written (per-file errors are in the "
+        "report); 1 the scan could not run or a report could not be written; 2 usage error, including a report "
+        "path that already exists; 130 interrupted (the files finished so far are still written).",
+    )
     sc.add_argument("folder")
     sc.add_argument("-r", "--recursive", action="store_true", help="Include sub-folders (off by default).")
-    sc.add_argument("--all-files", action="store_true", help="Probe every file, not only known media extensions.")
+    sc.add_argument("--all-files", action="store_true",
+                    help="Probe every file. By default only known media extensions are tried and the rest are "
+                    "counted as skipped.")
     sc.add_argument("--deep", action="store_true", help="Decode each file to check integrity (slower).")
     sc.add_argument("--no-hash", action="store_true", help="Skip SHA-256 (disables duplicate detection).")
     sc.add_argument("--csv", metavar="OUT.csv", help="Write a CSV table.")
     sc.add_argument("--json", metavar="OUT.json", help="Write a JSON report.")
-    sc.add_argument("-q", "--quiet", action="store_true")
+    sc.add_argument("--force", action="store_true",
+                    help="Replace an existing report file. A file that the scan itself reads, or any name with a "
+                    "media file extension, is never replaced.")
+    sc.add_argument("-j", "--jobs", type=_jobs, default=None, metavar="N",
+                    help=f"Files to process at the same time (default: {default_jobs()} on this machine). "
+                    "The report order does not depend on it.")
+    sc.add_argument("-q", "--quiet", action="store_true", help="Do not print one progress line per file.")
     sc.set_defaults(func=_cmd_scan)
 
     sv = sub.add_parser("serve", help="Run the local service and web UI.")
-    sv.add_argument("--host", default="127.0.0.1")
-    sv.add_argument("--port", type=int, default=8765)
-    sv.add_argument("--max-upload-mb", type=int, default=None)
+    sv.add_argument("--host", default="127.0.0.1", help="Address to listen on (default: 127.0.0.1, this computer only).")
+    sv.add_argument("--port", type=_port, default=8765, help="Port to listen on (default: 8765).")
+    sv.add_argument("--max-upload-mb", type=int, default=None, metavar="MB",
+                    help="Largest file the web UI may open, in MiB (default: AWB_MAX_UPLOAD_MB or 2048).")
     sv.set_defaults(func=_cmd_serve)
     return p
 
 
+def _make_output_robust() -> None:
+    """Never let an unencodable character (odd locale, odd file name) abort the output."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(errors="backslashreplace")
+            except (ValueError, OSError):  # pragma: no cover - stream already detached or closed
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    return args.func(args)
+    _make_output_robust()
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return EXIT_INTERRUPTED
+    except BrokenPipeError:  # e.g. piped into `head`; not an error worth a traceback
+        try:
+            sys.stdout.close()
+        except OSError:
+            pass
+        return EXIT_FAILED
 
 
 if __name__ == "__main__":

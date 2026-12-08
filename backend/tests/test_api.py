@@ -544,6 +544,9 @@ def test_display_name_sanitising():
     assert safe_display_name("\\\\server\\share\\song.wav") == "song.wav"
     assert safe_display_name("back\\slash.wav") == "back\\slash.wav"  # a legal name outside Windows
     assert safe_display_name(" leading space.wav") == " leading space.wav"
+    assert safe_display_name("new\nline\t.wav") == "new line .wav"
+    assert safe_display_name("song\u202egnp.exe") == "songgnp.exe"  # no right-to-left override disguise
+    assert safe_display_name("\u05e9\u05d9\u05e8.wav") == "\u05e9\u05d9\u05e8.wav"  # real right-to-left names are kept
     assert safe_display_name("   ") == "untitled" and safe_display_name("dir/..") == "untitled"
     assert safe_display_name("தமிழ் பண்.wav") == "தமிழ் பண்.wav"
     assert safe_display_name("a\x00b.wav") == "ab.wav"

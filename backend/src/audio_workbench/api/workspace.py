@@ -140,7 +140,7 @@ class OpenFile:
             }
         key = (rep.container.format_name or "", stream.codec_name or "")
         depth_ok = stream.stored_bit_depth is None or stream.stored_bit_depth <= 24
-        if key in _NATIVE_PLAYBACK and depth_ok and not getattr(stream, "decoder_override", None):
+        if key in _NATIVE_PLAYBACK and depth_ok and not stream.decoder_override:
             return {
                 "kind": "original",
                 "url": f"/api/files/{self.file_id}/original",
@@ -452,7 +452,7 @@ class Workspace:
         if not report.audio_streams:
             return 0
         stream = report.audio_streams[0]
-        seconds, _ = reference_duration(report)
+        seconds, _, _ = reference_duration(report)
         if not seconds or not stream.sample_rate_hz or not stream.channels:
             return 0
         frames = int(seconds * stream.sample_rate_hz)
@@ -748,19 +748,24 @@ def _pid_alive(pid: int) -> bool:
 
 
 _WINDOWS_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+# Characters that change how the text around them is laid out. In a file name they serve
+# only to disguise it ("\u202egnp.exe" is shown as "exe.png"), so they are dropped from display names.
+_LAYOUT_CONTROLS = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 
 def safe_display_name(name: str) -> str:
     """Base name only, control characters removed (Unicode kept); for display, never used as a path.
 
-    A backslash is a legal character in file names everywhere but Windows, so it only separates
+    Line breaks become spaces and bidirectional-layout controls are dropped, so a name cannot
+    be made to look like another one. A backslash is a legal character in file names everywhere but Windows, so it only separates
     folders when the name is a Windows path (drive letter or UNC prefix). Spaces are kept as given.
     Names longer than 200 characters are shortened in the middle so the extension survives.
     """
     text = name or ""
     if _WINDOWS_PATH.match(text):
         text = text.replace("\\", "/")
-    cleaned = sanitize_text(text.rsplit("/", 1)[-1])
+    cleaned = _LAYOUT_CONTROLS.sub("", sanitize_text(text.rsplit("/", 1)[-1]))
+    cleaned = re.sub(r"[\t\r\n]+", " ", cleaned)
     if not cleaned.strip() or cleaned in (".", ".."):
         cleaned = "untitled"
     if len(cleaned) <= 200:

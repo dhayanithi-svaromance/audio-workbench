@@ -33,13 +33,21 @@ def frames_to_seconds(frame: int, sample_rate_hz: int) -> float:
 def seconds_to_frame(seconds: float, sample_rate_hz: int) -> int:
     """Convert seconds to the index of the frame that *contains* that instant.
 
-    Uses floor so that ``seconds_to_frame(frames_to_seconds(n, sr), sr) == n``
-    for every integer ``n`` (a small epsilon absorbs float rounding).
+    Returns the frame ``n`` with ``frames_to_seconds(n) <= seconds < frames_to_seconds(n + 1)``,
+    so ``seconds_to_frame(frames_to_seconds(n, sr), sr) == n`` for every frame index
+    ``n``. The first guess ``floor(seconds * sr)`` can be one frame off because of
+    floating-point rounding (from about 8.5 minutes at 44.1 kHz), so it is corrected
+    against the exact definition instead of being nudged by a fixed epsilon.
     """
     _require_positive(sample_rate_hz, "sample_rate_hz")
-    if seconds < 0:
-        raise ValueError("seconds must be >= 0")
-    return int(math.floor(seconds * sample_rate_hz + 1e-9))
+    if not (seconds >= 0) or math.isinf(seconds):
+        raise ValueError("seconds must be a finite number >= 0")
+    frame = int(math.floor(seconds * sample_rate_hz))
+    while (frame + 1) / sample_rate_hz <= seconds:
+        frame += 1
+    while frame > 0 and frame / sample_rate_hz > seconds:
+        frame -= 1
+    return frame
 
 
 def amplitude_to_dbfs(amplitude: float) -> float:
