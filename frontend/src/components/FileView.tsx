@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, getSpectrogramInfo, getWaveform, type Envelope, type OpenedFile, type SpectrogramInfo, type WaveformPeaks } from "../api";
 import { formatBitrate, formatBytesShort, formatChannels, formatCount, formatDuration, formatSampleRate, MISSING } from "../format";
-import { defaultNFft, formatFrequency, isGone } from "../spectrogram";
+import { defaultNFft, formatFrequency, isDecodeGone, isGone, RecoveryBudget } from "../spectrogram";
 import { durationSummary, playableUrl, type DecodeState } from "../summary";
 import { fullView, type Selection, type View } from "../timeline";
 import { useEnsured } from "../useEnsured";
@@ -74,6 +74,14 @@ export function FileView({ file, tab, active = true }: Props) {
 
   // ------------------------------------------------------------------ decode
   const decode = useEnsured(file.file_id, "decode", NO_PARAMS, Boolean(stream));
+  // Products the service lost after making them are requested again, AUTO_RECOVERIES times in
+  // a row; a successful load resets the count.
+  const recoveries = useRef(new RecoveryBudget());
+  const recover = useCallback((what: string, retry: () => void): boolean => {
+    if (!recoveries.current.take(what)) return false;
+    retry();
+    return true;
+  }, []);
 
   useEffect(() => {
     if (!decode.ready) {
@@ -84,14 +92,16 @@ export function FileView({ file, tab, active = true }: Props) {
     setWave({ status: "loading" });
     getWaveform(file.file_id, { buckets: OVERVIEW_BUCKETS }, controller.signal)
       .then((envelope) => {
+        recoveries.current.loaded("decode");
         setWave({ status: "ready", envelope });
         // Keep a view the user has already moved; a new file starts on the whole timeline.
         setView((v) => v ?? fullView(envelope.analysis.results.decoded_duration_seconds));
       })
       .catch((err: unknown) => {
-        if (!controller.signal.aborted) {
-          setWave({ status: "error", message: err instanceof Error ? err.message : "The waveform could not be loaded." });
-        }
+        if (controller.signal.aborted) return;
+        // The decoded audio was lost since it was made: decode again rather than show a dead end.
+        if (err instanceof ApiError && isDecodeGone(err) && recover("decode", decode.retry)) return;
+        setWave({ status: "error", message: err instanceof Error ? err.message : "The waveform could not be loaded." });
       });
     return () => controller.abort();
   }, [file.file_id, decode.ready, waveAttempt]);
@@ -141,10 +151,8 @@ export function FileView({ file, tab, active = true }: Props) {
       .then((info) => setSpectrogramState({ status: "ready", key: spectrogramKey, envelope: info }))
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
-        if (err instanceof ApiError && isGone(err)) {
-          spectrogram.retry(); // evicted since it was made: compute it again rather than show a dead end
-          return;
-        }
+        // Evicted or lost since it was made: compute it again rather than show a dead end.
+        if (err instanceof ApiError && isGone(err) && recover(`spectrogram ${spectrogramKey}`, spectrogram.retry)) return;
         const message = err instanceof Error ? err.message : "The spectrogram could not be loaded.";
         setSpectrogramState({ status: "error", key: spectrogramKey, message });
       });
@@ -287,7 +295,8 @@ export function FileView({ file, tab, active = true }: Props) {
                 onSelect={setSelection}
                 onSelectionPreview={setPreview}
                 onViewChange={changeView}
-                onGone={spectrogram.retry}
+                onGone={() => recover(`spectrogram ${spectrogramKey}`, spectrogram.retry)}
+                onLoaded={() => recoveries.current.loaded(`spectrogram ${spectrogramKey}`)}
               />
             ) : (
               <div className="spectrogram-pending">

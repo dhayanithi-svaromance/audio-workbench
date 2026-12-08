@@ -3,8 +3,9 @@
 Exit status
 -----------
 ``probe``: 0 when the file was read and no error-level finding was made; 1 when the
-file could not be read or an error was found (no audio stream, truncated data,
-undecodable audio with ``--deep``); 2 for a usage error.
+file could not be read, an error was found (no audio stream, sample rate or channel count
+unavailable, truncated data, undecodable audio with ``--deep``) or standard output could not
+be written; 2 for a usage error.
 
 ``scan``: 0 when the scan ran to the end and every requested report was written
 (per-file errors are in the report and the summary line, not in the exit status);
@@ -378,7 +379,7 @@ def _write_reports(report: ScanReport, outputs: dict[str, Path], *, force: bool)
     if failed:
         # The scan is finished and must not be thrown away with it: hand the result over on stdout.
         print("The report follows on standard output so that the finished scan is not lost.", file=sys.stderr)
-        print(scan_to_json(report))
+        print(terminal_safe_json(scan_to_json(report)))
     return failed
 
 
@@ -464,8 +465,9 @@ def build_parser() -> argparse.ArgumentParser:
     pr = sub.add_parser(
         "probe",
         help="Technical report for one file (read-only).",
-        epilog="Exit status: 0 no error found; 1 the file could not be read or an error-level finding was made "
-        "(no audio stream, truncated data, undecodable audio); 2 usage error.",
+        epilog="Exit status: 0 no error found; 1 the file could not be read, an error-level finding was made "
+        "(no audio stream, sample rate or channel count unavailable, truncated data, undecodable audio) "
+        "or standard output could not be written; 2 usage error.",
     )
     pr.add_argument("file")
     pr.add_argument("--json", action="store_true",

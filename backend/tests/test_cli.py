@@ -633,3 +633,30 @@ def test_a_folder_given_as_dot_is_named(tmp_path, capsys, monkeypatch):
     monkeypatch.chdir(tmp_path)
     code, out, err = run(capsys, "probe", ".")
     assert code == 1 and err.startswith("error: .: ")
+
+
+def test_scan_json_handed_over_on_stdout_is_terminal_safe(tmp_path, media, capsys, monkeypatch):
+    root = tmp_path / "lib"
+    root.mkdir()
+    shutil.copy(media["mono_s16"], root / "a\u202ebc\x7f\x9b.wav")
+
+    def disk_full(path, text, *, overwrite=False):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(cli, "write_text", disk_full)
+    code, out, err = run(capsys, "scan", str(root), "-q", "--no-hash", "--json", str(tmp_path / "r.json"))
+    assert code == 1
+    for raw in ("\u202e", "\x7f", "\x9b"):
+        assert raw not in out
+    assert "\\u202e" in out
+    assert json.loads(out)["summary"]["file_count"] == 1
+
+
+def test_scan_json_on_stdout_escapes_c1_and_del(tmp_path, media, capsys):
+    root = tmp_path / "lib"
+    root.mkdir()
+    shutil.copy(media["mono_s16"], root / "x\x7fy\x85z.wav")
+    code, out, err = run(capsys, "scan", str(root), "-q", "--no-hash")
+    assert code == 0
+    assert "\x7f" not in out and "\x85" not in out
+    assert json.loads(out)["files"][0]["relative_path"] == "x\x7fy\x85z.wav"

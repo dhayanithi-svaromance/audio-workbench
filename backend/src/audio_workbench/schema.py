@@ -109,7 +109,8 @@ class AudioStreamInfo(_Model):
         default="unavailable",
         description=(
             "'stream': declared by the stream header and consistent with the file (exact for PCM and DSD, "
-            "otherwise within 5 % of the whole-file or measured bitrate, or uncheckable; see bitrate_note). "
+            "otherwise within 2 % of the whole-file bitrate or 5 % of the measured bitrate, or uncheckable; "
+            "see bitrate_note). "
             "'container': FFprobe's whole-file bitrate (file size over container duration) of a file whose only "
             "stream is this one; it includes header overhead. 'measured': total size of this stream's packets "
             "divided by the time those packets cover, never by a declared duration."
@@ -284,7 +285,10 @@ class SpectrogramInfo(_Model):
     code_zero_dbfs: int = Field(description="Level code that means 0 dBFS.")
     db_per_code: float = Field(description="dBFS = (code - code_zero_dbfs) * db_per_code, for codes 1 to 254.")
     floor_dbfs: float = Field(description="Level of code 1. Code 0 means 'below this', including digital silence.")
-    ceiling_dbfs: float = Field(description="Level of code 255, which also stands for anything higher.")
+    ceiling_dbfs: float = Field(
+        description="Nominal level of code 255 (its centre). Code 255 also stands for anything louder, so it "
+        "covers every level from half a step below this value upward."
+    )
     partial_frames_start: int = Field(description="Leading frames whose window starts before the file.")
     partial_frames_end: int = Field(description="Trailing frames whose window runs past the end of the file.")
     max_tile_columns: int

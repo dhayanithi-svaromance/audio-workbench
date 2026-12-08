@@ -164,7 +164,7 @@ def test_original_supports_range_requests(client, media):
 def test_job_listing_cancel_and_retry(client, media):
     fid = opened(client, media["mono_s16"])
     start = client.get("/api/jobs").json()
-    assert start == {"revision": 0, "jobs": []}
+    assert start == {"revision": 0, "jobs": [], "removed": [], "resync": False}
     job = ensure(client, fid, "decode").json()["job"]
     listing = client.get("/api/jobs", params={"since": 0}).json()
     assert [j["id"] for j in listing["jobs"]] == [job["id"]] and listing["revision"] >= 1
@@ -744,3 +744,53 @@ def test_workspace_is_removed_on_shutdown_and_stale_ones_are_swept(tmp_path, med
         assert len(list(root.iterdir())) == 2
     assert not root.exists()
     assert sweep_stale_workspaces(parent) == 0
+
+
+def test_an_unexpected_error_is_a_problem_body_with_the_safe_headers(client, monkeypatch):
+    def broken(**kwargs):
+        raise RuntimeError("boom /secret/path")
+
+    monkeypatch.setattr(client.app.state.jobs, "list", broken)
+    r = client.get("/api/jobs")
+    assert r.status_code == 500
+    assert r.json() == {"detail": "The service failed unexpectedly; the service log has the details.",
+                        "code": "internal_error", "job": None}
+    assert "/secret/path" not in r.text
+    assert r.headers["x-frame-options"] == "DENY" and r.headers["x-content-type-options"] == "nosniff"
+    assert r.headers["cache-control"] == "no-store"
+
+
+def test_a_missing_asset_is_not_cached_for_a_year(tmp_path, monkeypatch):
+    monkeypatch.setenv("AWB_MIN_FREE_MB", "0")
+    ui = tmp_path / "ui"
+    (ui / "assets").mkdir(parents=True)
+    (ui / "index.html").write_text("<!doctype html><title>t</title>")
+    with TestClient(create_app(static_dir=ui, workspace_parent=tmp_path / "ws", job_workers=0), base_url=BASE) as c:
+        r = c.get("/assets/index-gone.js")
+        assert r.status_code == 404 and r.headers["cache-control"] == "no-cache"
+
+
+def test_unusual_methods_on_api_paths_get_true_answers(client, media):
+    fid = opened(client, media["mono_s16"])
+    r = client.request("TRACE", "/api/health")
+    assert r.status_code == 405 and r.headers["allow"] == "GET" and r.json()["code"] == "method_not_allowed"
+    r = client.request("PROPFIND", f"/api/files/{fid}")
+    assert r.status_code == 405 and r.headers["allow"] == "DELETE, GET"
+    r = client.request("TRACE", "/api/nothing/here")
+    assert r.status_code == 404 and r.json()["code"] == "not_found"
+
+
+def test_lost_decoded_audio_is_decoded_again_on_request(client, media):
+    fid = decoded(client, media["mono_s16"])
+    folder = client.app.state.workspace.root / fid
+    assert client.get(f"/api/files/{fid}/waveform", params={"buckets": 64}).status_code == 200
+    (folder / "pcm.f32").unlink()
+    (folder / "peaks.f32").unlink()
+    r = client.get(f"/api/files/{fid}/waveform", params={"buckets": 64})
+    assert r.status_code == 409 and r.json()["code"] == "decode_not_started"
+    r = client.get(f"/api/files/{fid}/waveform", params={"buckets": 64})
+    assert r.status_code == 409 and "request it again" in r.json()["detail"]
+    r = ensure(client, fid, "decode")
+    assert r.status_code == 202 and r.json()["ready"] is False   # not "ready" for ever with no files
+    run(client)
+    assert client.get(f"/api/files/{fid}/waveform", params={"buckets": 64}).status_code == 200

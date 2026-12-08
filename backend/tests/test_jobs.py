@@ -180,7 +180,7 @@ def test_since_polling_reports_only_changes():
     a, _ = m.submit("k", "f", {"i": 1}, lambda ctx: ctx.report(0.5, "half"))
     b, _ = m.submit("k", "g", {"i": 2}, lambda ctx: 1)
     rev = m.list()["revision"]
-    assert m.list(since=rev) == {"revision": rev, "jobs": []}
+    assert m.list(since=rev) == {"revision": rev, "jobs": [], "removed": [], "resync": False}
     m.cancel(a["id"])
     changed = m.list(since=rev)
     assert [j["id"] for j in changed["jobs"]] == [a["id"]] and changed["revision"] > rev
@@ -215,3 +215,35 @@ def test_jobs_of_a_closed_file_leave_history_when_they_end():
         release.set()
         jobs.shutdown(5)
 
+
+
+def test_pollers_learn_which_jobs_left_the_list():
+    m = JobManager(workers=0, history=2)
+    a, _ = m.submit("k", "f", {"i": 1}, lambda ctx: 1)
+    m.run_pending()
+    rev = m.list()["revision"]
+    m.forget_file("f")                        # a closed file's finished job leaves at once
+    out = m.list(since=rev)
+    assert out["removed"] == [a["id"]] and out["jobs"] == [] and out["revision"] > rev and not out["resync"]
+    assert m.list(since=out["revision"])["removed"] == []
+    assert m.list()["removed"] == []          # a full listing needs no removals
+    rev = out["revision"]
+    ids = []
+    for i in range(3):                        # history=2: the oldest finished job ages out
+        v, _ = m.submit("k", "g", {"i": i}, lambda ctx: 1)
+        ids.append(v["id"])
+        m.run_pending()
+    assert m.list(since=rev)["removed"] == [ids[0]]
+
+
+def test_a_poller_too_far_behind_is_told_to_resync(monkeypatch):
+    import audio_workbench.jobs as jobs_mod
+
+    m = JobManager(workers=0, history=0)
+    monkeypatch.setattr(m, "_removed", jobs_mod.deque(maxlen=2))
+    for i in range(4):
+        m.submit("k", f"f{i}", {}, lambda ctx: 1)
+        m.run_pending()
+    assert m.list(since=0)["resync"] is True
+    latest = m.list()["revision"]
+    assert m.list(since=latest)["resync"] is False

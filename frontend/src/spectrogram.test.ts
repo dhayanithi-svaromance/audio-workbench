@@ -21,6 +21,9 @@ import {
   type FrequencyScale,
   type TileMeta,
   formatBand,
+  AUTO_RECOVERIES,
+  RecoveryBudget,
+  isDecodeGone,
 } from "./spectrogram";
 
 const meta: TileMeta = {
@@ -238,5 +241,24 @@ describe("window size choices", () => {
     for (const sr of [4000, 8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000]) {
       expect(N_FFT_CHOICES).toContain(defaultNFft(sr));
     }
+  });
+});
+
+describe("recovering a product the service lost", () => {
+  it("recognises a lost decode", () => {
+    expect(isDecodeGone({ code: "decode_not_started" })).toBe(true);
+    expect(isDecodeGone({ code: "decode_pending" })).toBe(true);
+    expect(isDecodeGone({ code: "decode_failed" })).toBe(false);
+    expect(isDecodeGone({ code: null })).toBe(false);
+  });
+
+  it("re-requests once, then lets the error show, until the product loads again", () => {
+    const budget = new RecoveryBudget();
+    expect(AUTO_RECOVERIES).toBe(1);
+    expect(budget.take("decode")).toBe(true);
+    expect(budget.take("decode")).toBe(false); // lost again at once: no loop
+    expect(budget.take("spectrogram 1024")).toBe(true); // each product has its own budget
+    budget.loaded("decode");
+    expect(budget.take("decode")).toBe(true);
   });
 });

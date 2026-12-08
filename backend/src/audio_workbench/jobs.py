@@ -36,6 +36,8 @@ log = logging.getLogger(__name__)
 QUEUED, RUNNING, SUCCEEDED, FAILED, CANCELLED = "queued", "running", "succeeded", "failed", "cancelled"
 TERMINAL = frozenset({SUCCEEDED, FAILED, CANCELLED})
 PROGRESS_CAP_WHILE_RUNNING = 0.999
+# How many removals `list(since=...)` can report; a poller further behind is told to resync.
+REMOVED_KEPT = 1024
 
 
 class JobCancelled(Exception):
@@ -125,6 +127,9 @@ class JobManager:
         self._history, self._clock, self._new_id = history, clock, new_id
         self._stopping = False
         self._forgotten: set[str] = set()             # closed files: their jobs leave history when they end
+        # (revision, job id) of jobs that left the list, so pollers using ``since`` learn of it.
+        self._removed: deque[tuple[int, str]] = deque(maxlen=REMOVED_KEPT)
+        self._removed_floor = 0                         # removals at or below this revision are no longer listed
         self._threads: list[threading.Thread] = []
         n = default_workers() if workers is None else workers
         for i in range(n):                              # workers=0 -> inline mode for tests (run_pending)
@@ -181,7 +186,10 @@ class JobManager:
         with self._lock:
             jobs = [j.view() for j in self._jobs.values()
                     if (file_id is None or j.file_id == file_id) and (since is None or j.revision > since)]
-            return {"revision": self._revision, "jobs": jobs}
+            if since is None:
+                return {"revision": self._revision, "jobs": jobs, "removed": [], "resync": False}
+            removed = [jid for rev, jid in self._removed if rev > since]
+            return {"revision": self._revision, "jobs": jobs, "removed": removed, "resync": since < self._removed_floor}
 
     def cancel(self, job_id: str) -> dict[str, Any] | None:
         """Idempotent in every state. queued -> cancelled now; running -> cancel requested; terminal -> unchanged."""
@@ -341,6 +349,11 @@ class JobManager:
 
     def _drop(self, job_id: str) -> None:
         job = self._jobs.pop(job_id)
+        self._revision += 1
+        if len(self._removed) == self._removed.maxlen:
+            self._removed_floor = self._removed[0][0]
+        self._removed.append((self._revision, job_id))
+        self._changed.notify_all()
         if self._by_key.get(job.key) == job_id:
             del self._by_key[job.key]
 

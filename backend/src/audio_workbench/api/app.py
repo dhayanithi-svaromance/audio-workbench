@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import threading
 from collections.abc import AsyncIterator, Sequence
@@ -41,7 +42,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import ClientDisconnect
-from starlette.routing import Match
+from starlette.routing import Match, Route
 from starlette.types import Message, Receive, Scope, Send
 
 from .. import __version__
@@ -101,6 +102,7 @@ PROBLEM_RESPONSES: dict[int | str, dict[str, Any]] = {
         413: "The request or file is larger than allowed.",
         415: "Wrong content type.",
         422: "A parameter is not valid, or the work cannot be done for this file.",
+        500: "An unexpected internal error; the service log has the details.",
         503: "FFmpeg or FFprobe is not available.",
         507: "Not enough free disk space in the session workspace.",
     }.items()
@@ -116,7 +118,10 @@ class LocalGuard:
     * Every request body except the file upload is read here, up to ``SMALL_BODY_BYTES``, before
       the application sees it; a larger one is refused with 413 without being kept in memory.
     * Every response says it may not be framed or embedded by another origin, and the UI's own
-      files are cached safely: ``index.html`` is checked on every visit, hashed assets forever.
+      files are cached safely: ``index.html`` is checked on every visit, hashed assets forever
+      (only when they were found: a missing asset is not cached).
+    * An unexpected error becomes a 500 with the usual problem body and the same headers; the
+      traceback goes to the service log, never to the client.
     """
 
     def __init__(self, app: Any) -> None:
@@ -131,15 +136,30 @@ class LocalGuard:
         headers = dict(scope["headers"])
         static = not path.startswith("/api/") and path != "/api"
 
+        started = False
+
         async def send_safely(message: Message) -> None:
+            nonlocal started
             if message["type"] == "http.response.start":
+                started = True
                 out = [(k, v) for k, v in message.get("headers", []) if k.lower() not in {h for h, _ in SECURITY_HEADERS}]
                 out += list(SECURITY_HEADERS)
                 if static and not any(k.lower() == b"cache-control" for k, _ in out):
-                    immutable = path.startswith("/assets/")
+                    found = 200 <= int(message.get("status", 200)) < 300
+                    immutable = path.startswith("/assets/") and found
                     out.append((b"cache-control", b"public, max-age=31536000, immutable" if immutable else b"no-cache"))
                 message = {**message, "headers": out}
             await send(message)
+
+        async def run(receive_body: Receive) -> None:
+            try:
+                await self.app(scope, receive_body, send_safely)
+            except Exception:
+                if started:
+                    raise  # the response is under way; only the server can end it now
+                _log.exception("Unexpected error answering %s %s", method, path)
+                problem = Problem(500, "internal_error", "The service failed unexpectedly; the service log has the details.")
+                await _problem_response(problem)(scope, receive_body, send_safely)
 
         if method not in SAFE_METHODS:
             origin = headers.get(b"origin")
@@ -149,7 +169,7 @@ class LocalGuard:
                 await _problem_response(problem)(scope, receive, send_safely)
                 return
         if method == "POST" and path == "/api/files":
-            await self.app(scope, receive, send_safely)  # the upload route enforces its own limit while streaming
+            await run(receive)  # the upload route enforces its own limit while streaming
             return
         declared = headers.get(b"content-length", b"")
         if declared.isdigit() and int(declared) > SMALL_BODY_BYTES:
@@ -175,7 +195,42 @@ class LocalGuard:
                 return {"type": "http.request", "body": bytes(body), "more_body": False}
             return await receive()  # only the disconnect is left to come
 
-        await self.app(scope, replay, send_safely)
+        await run(replay)
+
+
+_log = logging.getLogger("audio_workbench.service")
+
+
+class ApiFallback:
+    """Answers every path under /api that no route serves, for any method.
+
+    405 with the methods the path really takes (an ``Allow`` header), or 404 when no route has
+    that path. Registered as a plain route without a method list, so unusual methods such as
+    TRACE are answered here too and never reach the UI's static files.
+    """
+
+    def __init__(self, router: Any) -> None:
+        self.router = router
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        allowed: set[str] = set()
+        for route in self.router.routes:
+            if isinstance(route, APIRoute):
+                match, _ = route.matches(scope)
+                if match in (Match.PARTIAL, Match.FULL):
+                    allowed |= route.methods
+        if allowed:
+            response = JSONResponse(
+                status_code=405,
+                content={"detail": "Method Not Allowed", "code": "method_not_allowed", "job": None},
+                headers={"Allow": ", ".join(sorted(allowed)), "Cache-Control": "no-store"},
+            )
+        else:
+            response = JSONResponse(
+                status_code=404, content={"detail": "Not Found", "code": "not_found", "job": None},
+                headers={"Cache-Control": "no-store"},
+            )
+        await response(scope, receive, send)
 
 
 def _too_large() -> Problem:
@@ -416,7 +471,12 @@ def create_app(
     def list_jobs(
         request: Request, file_id: str | None = Query(None, max_length=64), since: int | None = Query(None, ge=0)
     ) -> dict[str, Any]:
-        """Jobs changed after revision ``since`` (all jobs when omitted), plus the current revision."""
+        """Jobs changed after revision ``since`` (all jobs when omitted), plus the current revision.
+
+        ``removed`` lists jobs that left the list after ``since`` (their file was closed, or they
+        aged out of the history). ``resync`` is true when ``since`` is too old for that list to be
+        complete; the client should then ask again without ``since``.
+        """
         return request.app.state.jobs.list(file_id=file_id, since=since)
 
     @app.get("/api/jobs/{job_id}")
@@ -501,28 +561,9 @@ def create_app(
     app.add_api_route("/api/files/{file_id}/original", original, methods=["HEAD"], include_in_schema=False)
     app.add_api_route("/api/files/{file_id}/proxy", proxy, methods=["HEAD"], include_in_schema=False)
 
-    # A path under /api that no route serves is answered here, never by the UI's static files:
-    # 405 with the methods the route really takes, or 404.
-    @app.api_route(
-        "/api/{rest:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], include_in_schema=False
-    )
-    def api_fallback(request: Request, rest: str) -> JSONResponse:
-        allowed: set[str] = set()
-        for route in app.router.routes:
-            if isinstance(route, APIRoute) and route.endpoint is not api_fallback:
-                match, _ = route.matches(request.scope)
-                if match == Match.PARTIAL:
-                    allowed |= route.methods
-        if allowed:
-            return JSONResponse(
-                status_code=405,
-                content={"detail": "Method Not Allowed", "code": "method_not_allowed", "job": None},
-                headers={"Allow": ", ".join(sorted(allowed)), "Cache-Control": "no-store"},
-            )
-        return JSONResponse(
-            status_code=404, content={"detail": "Not Found", "code": "not_found", "job": None},
-            headers={"Cache-Control": "no-store"},
-        )
+    # A path under /api that no route serves is answered here, whatever the method, and never by
+    # the UI's static files: 405 with the methods the route really takes, or 404.
+    app.router.routes.append(Route("/api/{rest:path}", endpoint=ApiFallback(app.router), include_in_schema=False))
 
     static = static_dir or _default_static_dir()
     app.state.ui_available = bool(static and (static / "index.html").is_file())

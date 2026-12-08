@@ -45,7 +45,7 @@ from ..decode import (
     reference_duration,
     waveform_envelope,
 )
-from ..jobs import FAILED, QUEUED, RUNNING, JobCancelled, JobContext, JobError, JobManager
+from ..jobs import FAILED, QUEUED, RUNNING, SUCCEEDED, JobCancelled, JobContext, JobError, JobManager
 from ..media import MediaToolError, find_tool, media_url, scrub_paths, tool_version
 from ..pcmstore import DiskGuard, PcmStore, PcmWriter, StoreError
 from ..probe import probe_file, sanitize_text
@@ -356,6 +356,9 @@ class Workspace:
             return Problem(422, job["error"]["code"], job["error"]["message"], job)
         if job is not None and job["state"] in (QUEUED, RUNNING):
             return Problem(409, f"{kind}_pending", f"{what} is still being prepared.", job)
+        if job is not None and job["state"] == SUCCEEDED:
+            # It was made, then lost (evicted, or its files could no longer be read).
+            return Problem(409, f"{kind}_not_started", f"{what} is no longer available; request it again.", job)
         return Problem(409, f"{kind}_not_started", f"{what} has not been requested yet.", job)
 
     def require_decoded(self, of: OpenFile) -> PcmStore:
@@ -573,7 +576,12 @@ class Workspace:
         try:
             first, spb, mins, maxs, level = pcm.waveform(start, end, buckets)
         except (StoreError, OSError) as exc:
-            raise Problem(409, "decode_not_started", "The decoded audio is no longer available.") from exc
+            # The cache's files are gone or damaged. Forget it, so that asking for the decode again
+            # really decodes again instead of answering "ready" for ever.
+            with self._lock:
+                if of.pcm is pcm:
+                    of.pcm = None
+            raise Problem(409, "decode_not_started", "The decoded audio is no longer available; request the decode again.") from exc
         return waveform_envelope(
             of.technical, result, mins, maxs,
             first_frame=first, samples_per_bucket=spb, requested_buckets=buckets, source_level=level,

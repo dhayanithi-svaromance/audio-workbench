@@ -319,6 +319,36 @@ export function defaultNFft(sampleRate: number): number {
 }
 
 /** The service does not hold this spectrogram (any more), so it has to be requested again. */
+/** The service no longer holds the decoded audio (lost or damaged files): request the decode again. */
+export function isDecodeGone(err: { code: string | null }): boolean {
+  return err.code === "decode_not_started" || err.code === "decode_pending";
+}
+
+/**
+ * How many times in a row a lost product is requested again by itself. If it is lost again
+ * at once (for example a disk that keeps failing), the error is shown instead of looping.
+ */
+export const AUTO_RECOVERIES = 1;
+
+/** Counts automatic re-requests per product; a successful load gives the product its budget back. */
+export class RecoveryBudget {
+  private readonly used = new Map<string, number>();
+  constructor(private readonly limit = AUTO_RECOVERIES) {}
+
+  /** True (and counted) when `product` may be requested again by itself now. */
+  take(product: string): boolean {
+    const used = this.used.get(product) ?? 0;
+    if (used >= this.limit) return false;
+    this.used.set(product, used + 1);
+    return true;
+  }
+
+  /** The product loaded: it may be recovered again if it is lost later. */
+  loaded(product: string): void {
+    this.used.delete(product);
+  }
+}
+
 export function isGone(err: { code: string | null }): boolean {
   return err.code === "spectrogram_not_started" || err.code === "spectrogram_pending";
 }

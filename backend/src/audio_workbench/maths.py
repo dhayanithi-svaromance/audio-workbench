@@ -40,7 +40,8 @@ def seconds_to_frame(seconds: float, sample_rate_hz: int) -> int:
 
     Returns the frame ``n`` with ``frames_to_seconds(n) <= seconds < frames_to_seconds(n + 1)``,
     so ``seconds_to_frame(frames_to_seconds(n, sr), sr) == n`` for every frame index
-    ``n`` below 2**52. The first guess ``floor(seconds * sr)`` can be one frame off because of
+    ``n`` below 2**52 (from 2**52 to 2**53 a position is still answered, but the seconds value
+    may no longer name a single frame). The first guess ``floor(seconds * sr)`` can be one frame off because of
     floating-point rounding (from about 8.5 minutes at 44.1 kHz), so it is corrected
     against the exact definition instead of being nudged by a fixed epsilon.
 
