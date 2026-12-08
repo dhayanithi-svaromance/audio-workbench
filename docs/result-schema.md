@@ -51,7 +51,7 @@ Changes from 1.0 add fields and codes; no field was renamed or removed. Three th
 7. **`preprocessing`** lists everything done to the audio before analysis (decoding, resampling, downmixing, filtering, padding). An empty list means nothing was done.
 8. **Engine and version are mandatory.** Model-based engines also set `model_version`.
 9. **Unknown is `null`.** A field that cannot be determined is `null`, with a note or warning where the reason matters. A sample rate or channel count that FFprobe could not determine is `null`, never 0.
-10. **An estimate is flagged.** A duration that FFprobe derived from the bitrate carries `duration_is_estimate: true`. Such a duration is never compared with the decoded length as if it were a declared one, and neither is the duration of an MPEG-TS, MPEG-PS or Ogg file: these formats have no length field, so FFprobe takes the duration from timestamps.
+10. **An estimate is flagged.** A duration that FFprobe derived from the bitrate, and that Audio Workbench could not confirm, carries `duration_is_estimate: true`. It is not flagged where it is exact: uncompressed PCM in WAVE or Wave64, counted from the header, and constant-rate audio (PCM, DSD) whose packets cover the same time. Such a duration is never compared with the decoded length as if it were a declared one, and neither is the duration of an MPEG-TS, MPEG-PS or Ogg file: these formats have no length field, so FFprobe takes the duration from timestamps.
 
 ## Timebase
 
@@ -88,14 +88,14 @@ Fields: `file_name`, `size_bytes`, `container`, `audio_streams`, `other_stream_t
 | `bitrate_note` (1.1) | How `bitrate_bps` was obtained, in words. |
 | `duration_seconds`, `start_time_seconds` | The stream's own values. |
 | `duration_source` (1.1) | `stream` (the stream's duration field), `stream_tag` (a Matroska/WebM `DURATION` tag) or `header` (the frames present, counted by Audio Workbench from a WAVE or Wave64 header; used for uncompressed PCM when a decoder override applies or FFprobe would have estimated the duration). |
-| `duration_is_estimate` (1.1) | `true` when FFprobe estimated the duration from the bitrate. |
+| `duration_is_estimate` (1.1) | `true` when FFprobe derived the duration from the bitrate and it could not be confirmed (see rule 10). |
 | `tags` | Tags stored on the stream. Ogg keeps its tags here, not on the container. |
 
 **`bitrate_source`**:
 
 | Value | Meaning |
 |---|---|
-| `stream` | Declared by the stream header and consistent with the file: exact for PCM, otherwise within 2 % of the whole-file bitrate or within 5 % of the measured one. Also used, with a `bitrate_note`, when the declared value could not be checked. |
+| `stream` | Declared by the stream header and consistent with the file: exact for PCM and DSD, otherwise within 2 % of the whole-file bitrate or within 5 % of the measured one. Also used, with a `bitrate_note`, when the declared value could not be checked. |
 | `container` | The whole-file bitrate, used only when the stream declares none and is the file's only stream. Includes container and tag overhead. |
 | `measured` (1.1) | Total size of this stream's packets divided by the time those packets cover (demux only, nothing is decoded). Used when the declared value does not match the file. |
 | `unavailable` | Nothing declared and nothing measurable. |
@@ -117,7 +117,7 @@ Issue codes (1.1 additions marked):
 | `undeclared_data` (1.1) | warning | In a WAV file (not RF64), bytes inside the RIFF chunk follow the declared audio data without forming valid chunks. Players, and this tool, read only the declared data; the header's data size may be wrong. Valid chunks (such as `LIST` or `id3`), one pad byte, and bytes after the end of the RIFF chunk are not flagged. |
 | `headerless_format_assumed` (1.1) | warning | The container is a headerless raw format (for example `s16le`, `alaw`, `sln`). FFmpeg chose it from the extension and assumed the rate, channel count and sample format. |
 | `duration_unavailable` | warning | The container reports no duration. |
-| `duration_estimated` (1.1) | warning | FFprobe estimated the duration from the bitrate. |
+| `duration_estimated` (1.1) | warning | FFprobe derived the duration from the bitrate and it could not be confirmed. |
 | `declared_duration_mismatch` (1.1) | warning | The audio packets present cover a different time from the stream's declared duration. Checked while the bitrate is measured. The file may be truncated, or its header or timestamps may be wrong; a deep decode check measures the decoded length. |
 | `ogg_no_end_of_stream` (1.1) | warning | The last Ogg page is incomplete or lacks the end-of-stream flag. |
 | `decoder_corrected` (1.1) | warning | See `decoder_override`. |
@@ -164,7 +164,7 @@ Issue codes (all new in 1.1 except `decoder_messages`, `duration_mismatch`, `dec
 | `partial_pcm_packets` | warning | Several blocks of PCM data were shorter than one sample frame; the data is probably damaged or misaligned. |
 | `partial_final_frame` | info | The data ends with bytes that do not form a whole sample frame; that incomplete frame is dropped. For Wave64 the message adds that the format pads its data chunk to 8 bytes. |
 | `over_full_scale` | info | The sample peak exceeds 1.0. |
-| `duration_estimate_differs` | info | As `duration_mismatch`, but the file does not declare the figure (FFprobe estimated it from the bitrate, or the file is MPEG-TS, MPEG-PS or Ogg), so the decoded length is the reliable one. |
+| `duration_estimate_differs` | info | As `duration_mismatch`, but the file does not declare the figure (FFprobe estimated it from the bitrate and it could not be confirmed, or the file is MPEG-TS, MPEG-PS or Ogg), so the decoded length is the reliable one. |
 
 Duration tolerance: 5 ms or two samples, whichever is longer, for lossless codecs; 0.1 s or 4096 samples, whichever is longer, for all others.
 
@@ -214,9 +214,9 @@ In these routes `{id}` is the `file_id` returned by `POST /api/files`: a random 
 | `GET /api/files/{id}/original` | The stored copy's bytes. Byte ranges are supported. `HEAD` is answered too. |
 | `GET /api/files/{id}/proxy` | The playback proxy (FLAC). Byte ranges are supported. `HEAD` is answered too. `404 proxy_not_needed` for a file played from its original bytes; `422 proxy_unsupported` (or `no_audio_stream`) for a file that cannot be played. |
 
-A method a route does not take is answered `405 method_not_allowed`, with an `Allow` header naming the methods it takes; a path under `/api` that no route serves is answered `404 not_found`.
+For `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`: a method a route does not take is answered `405 method_not_allowed`, with an `Allow` header naming the methods it takes, and a path under `/api` that no route serves is answered `404 not_found`. Any other method is answered `405 method_not_allowed`, on any path.
 
-**Requests from web pages.** A request with any method other than `GET`, `HEAD` and `OPTIONS` that carries an `Origin` header other than `http://` followed by its own `Host` header is refused with `403 cross_origin`. Requests without `Origin`, such as those from `curl`, are not affected. Request bodies are limited to 64 KiB (`413 request_too_large`), except the upload to `POST /api/files`, which has its own limit. Every response carries `Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin` and `Referrer-Policy: no-referrer`. Responses outside `/api` (the web UI's files) carry `Cache-Control: no-cache`, except those under `/assets/`, whose names carry a hash of their content: `Cache-Control: public, max-age=31536000, immutable`.
+**Requests from web pages.** A request with any method other than `GET`, `HEAD` and `OPTIONS` that carries an `Origin` header other than `http://` followed by its own `Host` header is refused with `403 cross_origin`. Requests without `Origin`, such as those from `curl`, are not affected. Request bodies are limited to 64 KiB (`413 request_too_large`), except the upload to `POST /api/files`, which has its own limit. Every response except a `500` from an unexpected internal error carries `Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin` and `Referrer-Policy: no-referrer`. Responses outside `/api` (the web UI's files) carry `Cache-Control: no-cache`, except those under `/assets/`, whose names carry a hash of their content: `Cache-Control: public, max-age=31536000, immutable`.
 
 **File object**: `file_id`, `display_name`, `technical` (a `technical_probe` envelope), `playback`, `decoded` (`true` once the decode exists).
 
@@ -298,7 +298,7 @@ Every error from an `/api` route has the same JSON body:
 { "detail": "The decode of this file is still being prepared.", "code": "decode_pending", "job": { } }
 ```
 
-`detail` is a sentence for the user, `code` is stable, and `job` is the job that is producing or failed to produce what was asked for, or `null`. The one exception is a request whose `Host` header is not a loopback name: it is answered `400` with a plain-text body.
+`detail` is a sentence for the user, `code` is stable, and `job` is the job that is producing or failed to produce what was asked for, or `null`. There are two exceptions. A request whose `Host` header is not a loopback name is answered `400` with a plain-text body. An unexpected internal error is answered `500` with a plain-text body and without the headers listed under "Requests from web pages".
 
 | Status | Codes |
 |---|---|
@@ -360,7 +360,7 @@ Codes a failed job can carry in `error.code`:
 
 **A record** (these are also the CSV columns, in this order): `relative_path`, `status`, `error`, `size_bytes`, `sha256`, `container`, `codec`, `compression`, `sample_rate_hz`, `channels`, `channel_layout`, `stored_bit_depth`, `decoder_sample_format`, `bitrate_bps`, `duration_seconds`, `decoded_duration_seconds`, `extension_check`, `artwork`, `title`, `artist`, `album`, `warnings`, and (1.1) `kind`, `bitrate_source`, `valid_bits_per_sample`, `duration_is_estimate`.
 
-- `status` is `error` whenever the file could not be read or any error-level finding exists (no audio stream, truncated data, undecodable audio, a deep check that could not run). Otherwise it is `ok`. Without `--deep`, `ok` means the header could be read and showed no error; damage inside the audio data is found only by the deep check.
+- `status` is `error` whenever the file could not be read or any error-level finding exists (no audio stream, truncated data, sample rate or channel count of the first audio stream unknown, undecodable audio, a deep check that could not run). Otherwise it is `ok`. Without `--deep`, `ok` means the header could be read and showed no error; damage inside the audio data is found only by the deep check.
 - `error` is the reason in words, at most 2000 characters.
 - `warnings` holds the issue codes of the probe and, with `--deep`, of the decode. The scan adds one code of its own, `deep_check_failed`.
 - `kind` is `file`, or `folder` for a sub-folder that could not be read (its `relative_path` ends in `/`).
@@ -383,7 +383,7 @@ Exit status:
 
 | Command | 0 | 1 | 2 | 130 |
 |---|---|---|---|---|
-| `probe` | Read, no error-level finding | Could not be read, an error-level finding (no audio stream, truncated data, undecodable audio with `--deep`), or standard output could not be written | Usage error | Interrupted |
+| `probe` | Read, no error-level finding | Could not be read, an error-level finding (no audio stream, truncated data, sample rate or channel count of the first audio stream unknown, undecodable audio with `--deep`, or a `--deep` check that could not run), or standard output could not be written | Usage error | Interrupted |
 | `scan` | Finished and every requested report written; per-file errors are in the report | Could not run, or a report could not be written, to a file or to standard output | Usage error, including a folder that does not exist and a report path that exists or cannot be used | Interrupted; the files finished so far are still written |
 
 `serve` exits with 2 for a usage error, including a port, upload limit or disk limit that makes no sense (`--max-upload-mb 0`, `AWB_MAX_UPLOAD_MB=abc`, `AWB_MAX_PCM_MB=0`), and with 130 after Ctrl-C. After `SIGTERM` it ends by that signal (a shell reports 143); after `SIGHUP` (the terminal was closed) it exits with 0. In all three cases it first cancels running jobs and deletes its workspace.

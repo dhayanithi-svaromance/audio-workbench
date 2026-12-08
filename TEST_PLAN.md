@@ -54,7 +54,7 @@ All of these are synthetic. They prove that the measurements are computed correc
 | Corrupt, truncated and mislabelled files | `test_probe.py`, `test_decode.py`, `test_api.py` |
 | No absolute paths in reports or errors | `test_probe.py`, `test_scan_export.py`, `test_api.py`, `test_media.py`, `test_jobs.py` |
 | Hostile file names are not treated as options or protocols | `test_probe.py`, `test_media.py` |
-| Terminal output carries no escape sequences from file names or tags; JSON printed to standard output escapes bidirectional-override and C1 control characters; names that are not UTF-8 do not stop `probe` or `scan` | `test_cli.py`, `test_media.py`, `test_probe.py`, `test_scan_export.py` |
+| Terminal output carries no escape sequences from file names or tags; JSON printed by `probe --json` writes bidirectional-override characters as escapes (tested with U+202E); names that are not UTF-8 do not stop `probe` or `scan` | `test_cli.py`, `test_media.py`, `test_probe.py`, `test_scan_export.py` |
 | CLI exit statuses, one-line errors, `probe --json` shape; output that cannot be written to standard output is exit status 1 | `test_cli.py` |
 | `serve` rejects senseless limits, stops cleanly on a signal and removes its workspace; a workspace left by a dead service is swept | `test_cli.py`, `test_api.py` |
 | Streaming peak computation equals a direct computation; the per-channel extremes, peak reduction and peak rounding equal reference implementations (NaN, infinities, ties, denormals, the float32 extremes) | `test_decode.py` (random data, irregular chunk sizes) |
