@@ -1,7 +1,9 @@
 import { useRef, useState } from "react";
+import { droppedFiles } from "../droppedFiles";
 
 interface Props {
-  onFiles: (files: File[]) => void;
+  /** Files to open, and the names of any folders that were dropped with them (folders are not opened). */
+  onFiles: (files: File[], folders?: string[]) => void;
   compact?: boolean;
 }
 
@@ -25,7 +27,8 @@ export function DropZone({ onFiles, compact = false }: Props) {
       onDrop={(e) => {
         e.preventDefault();
         setOver(false);
-        take(e.dataTransfer.files);
+        const { files, folders } = droppedFiles<File>(e.dataTransfer);
+        if (files.length > 0 || folders.length > 0) onFiles(files, folders);
       }}
     >
       {!compact && (

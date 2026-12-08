@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import {
+  ApiError,
   closeFile,
   getFile,
   getHealth,
   listFiles,
+  onFileNotHeld,
   onServiceUnreachable,
   openFile,
   ServiceUnreachableError,
@@ -11,6 +13,7 @@ import {
 } from "./api";
 import { DropZone } from "./components/DropZone";
 import { FileView, type Tab } from "./components/FileView";
+import { droppedFiles, FOLDER_MESSAGE } from "./droppedFiles";
 import { emptyFileList, fileListReducer, type FileListAction, type FileListState } from "./fileList";
 import { serviceAnswered, serviceUnreachable, type ServiceState } from "./serviceState";
 
@@ -43,6 +46,11 @@ interface Pending {
   message?: string;
 }
 
+/**
+ * What is known about the files the service holds: not asked yet, answered at
+ * least once, or asked without a usable answer (it is then asked again).
+ */
+type ListState = "unknown" | "known" | "failed";
 
 const reducer = (state: FileListState<OpenedFile>, action: FileListAction<OpenedFile>) => fileListReducer(state, action);
 
@@ -51,16 +59,25 @@ export default function App() {
   const [list, dispatch] = useReducer(reducer, undefined, emptyFileList<OpenedFile>);
   const [pending, setPending] = useState<Pending[]>([]);
   const [tab, setTab] = useState<Tab>("overview");
-  // False until the service has been asked once what it holds: before that, "no files" is not known.
-  const [listKnown, setListKnown] = useState(false);
+  // Until the service has said what it holds, "no files" is not known.
+  const [listState, setListState] = useState<ListState>("unknown");
   const counter = useRef(0);
   const listRef = useRef(list);
   listRef.current = list;
+  // True whenever the list should be compared with the service at the next answered
+  // health check: at start, after the service was unreachable, when the page is looked
+  // at again (another tab may have closed files), and after a comparison that failed.
+  const syncWanted = useRef(true);
+  const syncing = useRef(false);
+  const syncAgain = useRef(false);
+  // Files this page is closing: the service may still list them for a moment.
+  const closing = useRef(new Set<string>());
 
   // ------------------------------------------------------------ service status
   // The badge must describe the service as it is now, not as it was at page load:
   // it is checked on a timer, when the page becomes visible again, and at once
   // whenever any request fails to reach the service.
+  const syncFilesRef = useRef<() => Promise<void>>(async () => undefined);
   const checkHealth = useCallback(async (): Promise<boolean> => {
     // A service that accepts the connection but never answers is not "running" either.
     const controller = new AbortController();
@@ -69,9 +86,15 @@ export default function App() {
       const health = await getHealth(controller.signal);
       // An unchanged answer keeps the same state object, so a routine check re-renders nothing.
       setService((current) => serviceAnswered(current, health));
+      if (syncWanted.current) {
+        syncWanted.current = false;
+        void syncFilesRef.current();
+      }
       return true;
     } catch {
       setService(serviceUnreachable);
+      // It may come back restarted, with an empty workspace.
+      syncWanted.current = true;
       return false;
     } finally {
       clearTimeout(giveUp);
@@ -88,59 +111,93 @@ export default function App() {
       if (!stopped) timer = setTimeout(run, ok ? HEALTH_INTERVAL_MS : HEALTH_RETRY_MS);
     };
     const onVisible = () => {
-      if (document.visibilityState === "visible") void run();
+      if (document.visibilityState !== "visible") return;
+      // Another tab or window may have closed files while this page was not looked at.
+      syncWanted.current = true;
+      void run();
     };
     const unsubscribe = onServiceUnreachable(() => {
       setService(serviceUnreachable);
+      syncWanted.current = true;
       clearTimeout(timer);
       if (!stopped) timer = setTimeout(run, HEALTH_RETRY_MS);
     });
     void run();
     document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onVisible);
     window.addEventListener("online", onVisible);
     return () => {
       stopped = true;
       clearTimeout(timer);
       unsubscribe();
       document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
       window.removeEventListener("online", onVisible);
     };
   }, [checkHealth]);
+
   // ------------------------------------------------- files held by the service
-  // The service keeps every opened copy until it is closed. Whenever the service is
-  // (re)connected - page load, reload, or after it was unreachable - the list is
-  // compared with what it holds, so copies from before a reload can be seen and
-  // closed, and files a restarted service no longer has are not shown as open.
-  const syncFiles = useCallback(async () => {
+  // The service keeps every opened copy until it is closed, and any page may close
+  // one. The list is therefore compared with what the service holds whenever the two
+  // may have drifted apart: at page load or reload, after the service was unreachable,
+  // when the page is looked at again, and when the service answers 404 for a file.
+  // Copies from before a reload can then be seen and closed, and files the service no
+  // longer has are not shown as open.
+  const syncOnce = useCallback(async () => {
     const known = listRef.current.files.map((f) => f.file_id);
     try {
       const held = await listFiles();
-      const unknown = held.filter((h) => !known.includes(h.file_id));
+      const unknown = held.filter((h) => !known.includes(h.file_id) && !closing.current.has(h.file_id));
       const adopted: OpenedFile[] = [];
+      let complete = true;
       for (const h of unknown) {
         try {
           adopted.push(await getFile(h.file_id));
         } catch (err) {
-          // Closed in the meantime (404) is fine; an unreachable service ends the sync.
-          if (err instanceof ServiceUnreachableError) return;
+          if (err instanceof ServiceUnreachableError) throw err;
+          // Closed in the meantime (404) is fine; anything else leaves a held file unlisted.
+          if (!(err instanceof ApiError && err.status === 404)) complete = false;
         }
       }
       dispatch({ type: "synced", known, held: held.map((h) => h.file_id), adopted });
-      setListKnown(true);
-    } catch {
-      /* Unreachable or failing service: the health check reports it; sync runs again on reconnect. */
+      setListState("known");
+      if (!complete) syncWanted.current = true;
+    } catch (err) {
+      // Asked again at the next answered health check. An unreachable service is
+      // reported by the health check; any other failure is said next to the list.
+      syncWanted.current = true;
+      if (!(err instanceof ServiceUnreachableError)) setListState((state) => (state === "known" ? state : "failed"));
     }
   }, []);
 
-  const serviceOk = service.status === "ok";
-  useEffect(() => {
-    if (serviceOk) void syncFiles();
-  }, [serviceOk, syncFiles]);
+  /** Compare the list with the service. Calls made while one comparison runs are folded into one more. */
+  const syncFiles = useCallback(async () => {
+    if (syncing.current) {
+      syncAgain.current = true;
+      return;
+    }
+    syncing.current = true;
+    try {
+      // Bounded, so a service that keeps answering 404 for a file it lists cannot keep the page asking.
+      for (let pass = 0; pass < 3; pass++) {
+        syncAgain.current = false;
+        await syncOnce();
+        if (!syncAgain.current) break;
+      }
+    } finally {
+      syncing.current = false;
+    }
+  }, [syncOnce]);
+
+  syncFilesRef.current = syncFiles;
+  useEffect(() => onFileNotHeld(() => void syncFiles()), [syncFiles]);
 
   // Files are opened one after another; a failure is recorded and the rest continue.
-  const handleFiles = useCallback(async (incoming: File[]) => {
+  // A dropped folder is not sent at all: it is listed with the reason.
+  const handleFiles = useCallback(async (incoming: File[], folders: string[] = []) => {
     const jobs = incoming.map((file) => ({ file, key: `p${counter.current++}` }));
-    setPending((p) => [...p, ...jobs.map((j) => ({ key: j.key, name: j.file.name, status: "opening" as const }))]);
+    const refused = folders.map((name) => ({ key: `p${counter.current++}`, name, status: "failed" as const, message: FOLDER_MESSAGE }));
+    setPending((p) => [...p, ...jobs.map((j) => ({ key: j.key, name: j.file.name, status: "opening" as const })), ...refused]);
     for (const { file, key } of jobs) {
       try {
         const opened = await openFile(file);
@@ -156,12 +213,18 @@ export default function App() {
   const handleClose = useCallback(
     (fileId: string) => {
       dispatch({ type: "closed", fileId });
-      closeFile(fileId).catch((err: unknown) => {
-        // Unreachable: the health check takes over, and the list is compared again on
-        // reconnect. Any other failure means the service may still hold the copy, so
-        // compare now and show it again rather than pretend it was deleted.
-        if (!(err instanceof ServiceUnreachableError)) void syncFiles();
-      });
+      // Until the service has answered, a comparison must not list the file again.
+      closing.current.add(fileId);
+      closeFile(fileId).then(
+        () => closing.current.delete(fileId),
+        (err: unknown) => {
+          closing.current.delete(fileId);
+          // Unreachable: the health check takes over, and the list is compared again on
+          // reconnect. Any other failure means the service may still hold the copy, so
+          // compare now and show it again rather than pretend it was deleted.
+          if (!(err instanceof ServiceUnreachableError)) void syncFiles();
+        },
+      );
     },
     [syncFiles],
   );
@@ -177,8 +240,9 @@ export default function App() {
       if (!hasFiles(e)) return;
       const handled = e.defaultPrevented; // a drop zone already took it
       e.preventDefault();
-      const files = Array.from(e.dataTransfer?.files ?? []);
-      if (!handled && files.length > 0) void handleFiles(files);
+      if (handled) return;
+      const { files, folders } = droppedFiles<File>(e.dataTransfer);
+      if (files.length > 0 || folders.length > 0) void handleFiles(files, folders);
     };
     window.addEventListener("dragover", onDragOver);
     window.addEventListener("drop", onDrop);
@@ -242,7 +306,13 @@ export default function App() {
           <h2 className="sidebar-title">Open files</h2>
           {files.length === 0 && pending.length === 0 && (
             <p className="muted small" role="status">
-              {listKnown ? "None yet." : service.status === "down" ? "Not known while the service is unreachable." : "Checking…"}
+              {listState === "known"
+                ? "None yet."
+                : service.status === "down"
+                  ? "Not known while the service is unreachable."
+                  : listState === "failed"
+                    ? "Could not list the files the service already holds. Trying again; you can still open files."
+                    : "Checking…"}
             </p>
           )}
           <ul className="files">
@@ -316,7 +386,7 @@ export default function App() {
             .map((f) => (
               <FileView key={f.file_id} file={f} tab={tab} active={f.file_id === activeId} />
             ))}
-          {files.length === 0 && (listKnown || service.status === "down") && <DropZone onFiles={handleFiles} />}
+          {files.length === 0 && (listState !== "unknown" || service.status === "down") && <DropZone onFiles={handleFiles} />}
         </main>
       </div>
     </div>
