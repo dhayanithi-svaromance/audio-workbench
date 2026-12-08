@@ -481,6 +481,22 @@ def test_refuses_upload_that_cannot_fit_on_disk(tmp_path, monkeypatch):
         assert r.status_code == 507 and r.json()["code"] == "workspace_full"
 
 
+def test_decode_is_refused_up_front_when_it_cannot_fit(tmp_path, monkeypatch, media):
+    monkeypatch.setenv("AWB_MIN_FREE_MB", "0")
+    monkeypatch.setenv("AWB_MAX_PCM_MB", "1")
+    src = tmp_path / "long.flac"
+    ffmpeg("-f", "lavfi", "-i", "sine=440:r=48000:d=60", "-c:a", "flac", str(src))  # 11 MiB of float PCM
+    with make_client(tmp_path) as client:
+        fid = opened(client, src)
+        job = ensure(client, fid, "decode").json()["job"]
+        run(client)
+        done = client.get(f"/api/jobs/{job['id']}").json()
+        assert done["state"] == "failed" and done["error"]["code"] == "pcm_too_large"
+        assert "would need about" in done["error"]["message"]
+        folder = next(p for p in client.app.state.workspace.root.iterdir() if p.is_dir())
+        assert not [p.name for p in folder.iterdir() if "pcm" in p.name or "peaks" in p.name]
+
+
 def test_rejects_unreadable_and_empty(client, media):
     r = upload(client, media["garbage"])
     assert r.status_code == 422 and "Not readable" in r.json()["detail"] and r.json()["code"] == "not_media"
@@ -511,6 +527,10 @@ def test_without_a_built_ui_the_root_explains_itself(client):
 def test_display_name_sanitising():
     assert safe_display_name("../../etc/passwd") == "passwd"
     assert safe_display_name("C:\\Users\\me\\song.wav") == "song.wav"
+    assert safe_display_name("\\\\server\\share\\song.wav") == "song.wav"
+    assert safe_display_name("back\\slash.wav") == "back\\slash.wav"  # a legal name outside Windows
+    assert safe_display_name(" leading space.wav") == " leading space.wav"
+    assert safe_display_name("   ") == "untitled" and safe_display_name("dir/..") == "untitled"
     assert safe_display_name("தமிழ் பண்.wav") == "தமிழ் பண்.wav"
     assert safe_display_name("a\x00b.wav") == "ab.wav"
     assert safe_display_name("") == "untitled"

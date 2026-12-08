@@ -129,6 +129,42 @@ def test_mp3_encoder_padding_is_not_flagged(media):
     assert "duration_mismatch" not in codes(wf)
 
 
+@pytest.mark.parametrize("rate", [8000, 11025, 12000, 16000, 22050])
+def test_low_rate_mp3_padding_is_not_flagged(tmp_path, rate):
+    """Encoder padding is a fixed number of coding frames, so it lasts longer at low sample rates."""
+    path = tmp_path / f"low{rate}.mp3"
+    ffmpeg("-f", "lavfi", "-i", f"sine=440:r={rate}:d=5", "-c:a", "libmp3lame", "-b:a", "32k", str(path))
+    wf = compute_waveform(path, probe_file(path), target_buckets=50)
+    assert wf.analysis.results.decoded_frames == 5 * rate
+    assert "duration_mismatch" not in codes(wf), [w.message for w in wf.analysis.warnings]
+
+
+def test_lossy_file_missing_a_second_is_still_flagged(tmp_path):
+    path = tmp_path / "low.mp3"
+    ffmpeg("-f", "lavfi", "-i", "sine=440:r=8000:d=10", "-c:a", "libmp3lame", "-b:a", "32k", "-write_xing", "1", str(path))
+    cut = tmp_path / "cut.mp3"
+    data = path.read_bytes()
+    cut.write_bytes(data[: len(data) * 8 // 10])
+    wf = compute_waveform(cut, probe_file(cut), target_buckets=50)
+    assert {"duration_mismatch", "duration_estimate_differs"} & codes(wf)
+
+
+@pytest.mark.parametrize("frames", [1, 2, 441])
+def test_wave64_end_padding_is_a_note_not_a_decoder_warning(tmp_path, frames):
+    """24-bit stereo frames are 6 bytes and Wave64 pads the data chunk to 8: FFmpeg reports the pad."""
+    path = tmp_path / "pad.w64"
+    ffmpeg("-f", "lavfi", "-i", "sine=440:r=44100", "-frames:a", str(frames), "-af", f"atrim=end_sample={frames}",
+           "-ac", "2", "-c:a", "pcm_s24le", str(path))
+    wf = compute_waveform(path, probe_file(path), target_buckets=50)
+    assert wf.analysis.results.decoded_frames == frames
+    assert "decoder_messages" not in codes(wf) and not wf.analysis.errors
+    notes = [w for w in wf.analysis.warnings if w.code == "partial_final_frame"]
+    if (frames * 6) % 8:
+        assert len(notes) == 1 and notes[0].severity == "info"
+    else:
+        assert not notes
+
+
 def test_truncated_file_is_reported(media):
     env = probe_file(media["truncated_flac"])
     wf = compute_waveform(media["truncated_flac"], env, target_buckets=50)

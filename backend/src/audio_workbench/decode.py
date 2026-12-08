@@ -42,6 +42,9 @@ MAX_DECODE_CHANNELS = 64
 #: Allowed gap between decoded length and the declared duration before it is reported.
 LOSSLESS_DURATION_TOLERANCE_SECONDS = 0.005
 LOSSY_DURATION_TOLERANCE_SECONDS = 0.1
+#: Lossy codecs pad and delay by whole coding frames, which last longer at low sample rates
+#: (an 8 kHz MP3 is padded by about 0.18 s). The lossy tolerance is never less than this many samples.
+LOSSY_DURATION_TOLERANCE_SAMPLES = 4096
 PEAK_DECIMALS = 5
 
 _LEVEL_RE = re.compile(r"\[(panic|fatal|error|warning|info|verbose|debug|trace)\] ")
@@ -50,6 +53,10 @@ _RESAMPLE_RE = re.compile(
     r"auto_aresample.*?ch:(\d+) chl:(.+?) fmt:\S+ r:(\d+)Hz -> ch:(\d+) chl:(.+?) fmt:\S+ r:(\d+)Hz"
 )
 _ERROR_LEVELS = frozenset({"panic", "fatal", "error"})
+#: FFmpeg's PCM decoder on a final packet shorter than one sample frame (for example the padding
+#: that aligns a Sony Wave64 data chunk to 8 bytes). It is followed by a generic "Decoding error".
+_SHORT_PCM_PACKET_RE = re.compile(r"Invalid PCM packet, data has size (\d+) but at least a size of (\d+) was expected")
+_GENERIC_DECODING_ERROR_RE = re.compile(r"Decoding error: Invalid data found when processing input")
 
 
 class DecodeError(RuntimeError):
@@ -80,6 +87,8 @@ class DecodeStats:
     timed_out: bool = False
     #: Bytes at the end of the stream that did not form a whole sample frame.
     trailing_bytes: int = 0
+    #: ``(bytes_present, bytes_per_frame)`` for each PCM packet shorter than one sample frame.
+    short_pcm_packets: list[tuple[int, int]] = field(default_factory=list)
 
 
 def _read_exact(stream: BinaryIO, n: int) -> bytes:
@@ -173,9 +182,20 @@ def iter_decoded_chunks(
     stdout, stderr = proc.stdout, proc.stderr
 
     def _drain_stderr() -> None:
+        after_short_packet = False
         for raw in stderr:
             level, text = _clean_message(scrub_paths(raw.decode("utf-8", "replace").rstrip(), path, label))
             if level in _ERROR_LEVELS:
+                short = _SHORT_PCM_PACKET_RE.search(text)
+                if short:
+                    if len(stats.short_pcm_packets) < MAX_STORED_MESSAGES:
+                        stats.short_pcm_packets.append((int(short.group(1)), int(short.group(2))))
+                    after_short_packet = True
+                    continue
+                if after_short_packet and _GENERIC_DECODING_ERROR_RE.search(text):
+                    after_short_packet = False
+                    continue
+                after_short_packet = False
                 stats.message_count += 1
                 if len(stats.messages) < MAX_STORED_MESSAGES:
                     stats.messages.append(text)
@@ -488,6 +508,29 @@ def integrity_issues(result: DecodeResult) -> tuple[list[Issue], list[Issue]]:
         warnings.append(
             Issue(code="decoder_messages", message=f"The decoder reported {stats.message_count} error message(s): {sample}{more}")
         )
+    if len(stats.short_pcm_packets) == 1:
+        present, frame = stats.short_pcm_packets[0]
+        warnings.append(
+            Issue(
+                code="partial_final_frame",
+                message=(
+                    f"The audio data ends with {present} byte(s) that do not form a whole sample frame "
+                    f"({frame} bytes); they carry no audio and were ignored. Wave64 files normally end like "
+                    "this because the data chunk is padded to 8 bytes."
+                ),
+                severity="info",
+            )
+        )
+    elif stats.short_pcm_packets:
+        warnings.append(
+            Issue(
+                code="partial_pcm_packets",
+                message=(
+                    f"{len(stats.short_pcm_packets)} blocks of PCM data were shorter than one sample frame and "
+                    "were skipped by the decoder. The audio data is probably damaged or misaligned."
+                ),
+            )
+        )
     if stats.returncode not in (0, None):
         errors.append(
             Issue(code="decode_failed", message=f"FFmpeg exited with code {stats.returncode}; the decoded audio may be incomplete.", severity="error")
@@ -557,8 +600,10 @@ def integrity_issues(result: DecodeResult) -> tuple[list[Issue], list[Issue]]:
     ref = result.reference_duration_seconds
     if ref:
         diff = result.decoded_duration_seconds - ref
-        tolerance = LOSSLESS_DURATION_TOLERANCE_SECONDS if result.lossless else LOSSY_DURATION_TOLERANCE_SECONDS
-        tolerance = max(tolerance, 2.0 / result.sample_rate_hz)
+        if result.lossless:
+            tolerance = max(LOSSLESS_DURATION_TOLERANCE_SECONDS, 2.0 / result.sample_rate_hz)
+        else:
+            tolerance = max(LOSSY_DURATION_TOLERANCE_SECONDS, LOSSY_DURATION_TOLERANCE_SAMPLES / result.sample_rate_hz)
         if abs(diff) > tolerance:
             where = "the stream's declared duration" if result.reference_duration_source == "stream" else "the container-reported duration"
             if result.reference_is_estimate:

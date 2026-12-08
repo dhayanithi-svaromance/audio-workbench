@@ -27,6 +27,7 @@ from audio_workbench.spectrogram import (
     power_to_codes,
     pyramid_bytes,
     row_bins,
+    scaled_window,
     stft_power,
 )
 
@@ -131,7 +132,7 @@ def noise() -> np.ndarray:
 def test_t6_noise_level_depends_on_n_fft(noise, n_fft, expected):
     x = noise[: 48000 * 20]
     hop = n_fft // 4
-    w = hann_periodic(n_fft)
+    w = scaled_window(n_fft)
     frames = -(-len(x) // hop)
     padded = np.zeros(frame_start(frames - 1, n_fft) + n_fft - frame_start(0, n_fft), dtype=np.float32)
     padded[-frame_start(0, n_fft):-frame_start(0, n_fft) + len(x)] = x
@@ -379,3 +380,35 @@ def test_cancel_and_limits_leave_no_files(tmp_path):
     assert not list(tmp_path.iterdir())
     with pytest.raises(ValueError):
         compute_levels(reader(x), total_frames=10, n_fft=1000, channels=[0], on_columns=lambda c: None)
+
+
+def test_threads_do_not_change_the_result(noise):
+    x = np.stack([noise[: 48000 * 30], noise[48000 * 30: 48000 * 60]], axis=1)
+    results = []
+    for threads in (1, 4, None):
+        out: list[np.ndarray] = []
+        seen: list[int] = []
+        compute_levels(lambda a, b: x[a:b], total_frames=len(x), n_fft=1024, channels=[0, 1], on_columns=out.append,
+                       on_progress=lambda done, total: seen.append(done), threads=threads)
+        results.append(np.concatenate(out))
+        assert seen == sorted(seen) and seen[-1] == results[-1].shape[0]  # in order, complete
+    assert np.array_equal(results[0], results[1]) and np.array_equal(results[0], results[2])
+
+
+def test_threaded_run_can_be_cancelled_and_reports_errors(noise):
+    x = noise[: 48000 * 30].reshape(-1, 1)
+    calls = {"n": 0}
+
+    def cancel_after_three() -> bool:
+        calls["n"] += 1
+        return calls["n"] > 3
+
+    with pytest.raises(SpectrogramCancelled):
+        compute_levels(lambda a, b: x[a:b], total_frames=len(x), n_fft=512, channels=[0], on_columns=lambda c: None,
+                       should_cancel=cancel_after_three, threads=4)
+
+    def broken(a: int, b: int) -> np.ndarray:
+        raise OSError("disk went away")
+
+    with pytest.raises(OSError):
+        compute_levels(broken, total_frames=len(x), n_fft=512, channels=[0], on_columns=lambda c: None, threads=4)

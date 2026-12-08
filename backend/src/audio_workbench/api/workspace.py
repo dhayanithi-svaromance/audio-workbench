@@ -36,7 +36,15 @@ from typing import Any, BinaryIO
 
 import numpy as np
 
-from ..decode import Cancelled, DecodeError, DecodeResult, decode_audio, waveform_envelope
+from ..decode import (
+    BASE_BUCKET_FRAMES,
+    Cancelled,
+    DecodeError,
+    DecodeResult,
+    decode_audio,
+    reference_duration,
+    waveform_envelope,
+)
 from ..jobs import FAILED, QUEUED, RUNNING, JobCancelled, JobContext, JobError, JobManager
 from ..media import MediaToolError, find_tool, media_url, scrub_paths, tool_version
 from ..pcmstore import DiskGuard, PcmStore, PcmWriter, StoreError
@@ -383,6 +391,14 @@ class Workspace:
 
             ctx.report(None, "Starting the decoder")
             try:
+                expected = self._expected_pcm_bytes(of)
+                if expected > self.guard.max_file_bytes:
+                    raise StoreError(
+                        "pcm_too_large",
+                        f"The decoded audio would need about {expected // 2**20} MiB, more than the "
+                        f"{self.guard.max_file_bytes // 2**20} MiB limit for one file (AWB_MAX_PCM_MB).",
+                    )
+                self.guard.check_free(of.folder, expected)
                 result = decode_audio(
                     of.path, of.technical,
                     on_format=writer.begin, on_chunk=writer.write_chunk, on_peaks=writer.write_peaks,
@@ -413,6 +429,23 @@ class Workspace:
             store = replace(store, sample_rate_hz=result.sample_rate_hz, channels=result.channels)
             with self._lock:
                 of.decode_result, of.pcm = result, store
+
+    @staticmethod
+    def _expected_pcm_bytes(of: OpenFile) -> int:
+        """Size of the decoded-audio cache predicted from the header, 0 when the header cannot tell.
+
+        Checked before decoding starts so that a file that cannot fit fails at once instead of
+        after filling the disk. The decoder keeps checking while it writes, since headers can lie.
+        """
+        report = of.technical.analysis.results
+        if not report.audio_streams:
+            return 0
+        stream = report.audio_streams[0]
+        seconds, _ = reference_duration(report)
+        if not seconds or not stream.sample_rate_hz or not stream.channels:
+            return 0
+        frames = int(seconds * stream.sample_rate_hz)
+        return frames * stream.channels * 4 + (frames // BASE_BUCKET_FRAMES + 1) * stream.channels * 8
 
     def _run_proxy(self, file_id: str, ctx: JobContext) -> None:
         with self.lease(file_id) as of:
@@ -703,13 +736,22 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+_WINDOWS_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+
+
 def safe_display_name(name: str) -> str:
     """Base name only, control characters removed (Unicode kept); for display, never used as a path.
 
+    A backslash is a legal character in file names everywhere but Windows, so it only separates
+    folders when the name is a Windows path (drive letter or UNC prefix). Spaces are kept as given.
     Names longer than 200 characters are shortened in the middle so the extension survives.
     """
-    base = Path((name or "").replace("\\", "/")).name
-    cleaned = sanitize_text(base).strip() or "untitled"
+    text = name or ""
+    if _WINDOWS_PATH.match(text):
+        text = text.replace("\\", "/")
+    cleaned = sanitize_text(text.rsplit("/", 1)[-1])
+    if not cleaned.strip() or cleaned in (".", ".."):
+        cleaned = "untitled"
     if len(cleaned) <= 200:
         return cleaned
     suffix = Path(cleaned).suffix
