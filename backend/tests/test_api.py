@@ -108,7 +108,8 @@ def test_open_decode_waveform_and_close(client, media):
     assert client.get(f"/api/files/{fid}").status_code == 404
     assert client.get(f"/api/files/{fid}/waveform").json()["code"] == "file_not_open"
     assert sha256_file(src) == before  # original untouched
-    assert not list((client.app.state.workspace.root).glob("*/"))  # nothing left in the workspace
+    left = [p for p in client.app.state.workspace.root.iterdir() if p.is_dir()]
+    assert not left  # no file folder remains in the workspace
 
 
 def test_waveform_views_are_exact_at_every_zoom(client, tmp_path):
