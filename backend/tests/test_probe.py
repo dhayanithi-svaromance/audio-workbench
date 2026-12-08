@@ -1053,3 +1053,18 @@ def test_matroska_audio_that_starts_late_is_not_called_truncated(tmp_path, suffi
     assert (s.start_time_seconds or 0) > 1.5  # the case under test: the track ends at 6 s, after 4 s of audio
     assert "declared_duration_mismatch" not in codes(env)
     assert "the header declares" not in (s.bitrate_note or "")
+
+
+def test_a_cut_late_starting_matroska_track_quotes_what_the_header_declares(tmp_path):
+    path = tmp_path / "late.mkv"
+    ffmpeg("-f", "lavfi", "-i", "color=c=blue:s=64x64:r=5:d=6", "-itsoffset", "2", "-f", "lavfi", "-i", "sine=f=440:d=4",
+           "-map", "0:v", "-map", "1:a", "-c:v", "mpeg4", "-c:a", "libopus", str(path))
+    cut = tmp_path / "cut.mkv"
+    cut.write_bytes(path.read_bytes()[:30000])
+    env = probe_file(cut)
+    s = env.analysis.results.audio_streams[0]
+    issue = next(w for w in env.analysis.warnings if w.code == "declared_duration_mismatch")  # still detected
+    assert f"declares a duration of {s.duration_seconds:.3f} s (the track's end time" in issue.message
+    assert f"starts at {s.start_time_seconds:.3f} s" in issue.message
+    assert f"{s.duration_seconds - s.start_time_seconds:.3f} s long" in issue.message
+    assert f"the header declares {s.duration_seconds:.3f} s (the track's end time" in s.bitrate_note

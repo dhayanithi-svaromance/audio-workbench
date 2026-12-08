@@ -922,15 +922,15 @@ def _audio_stream(work: _Work, s: dict[str, Any], *, is_first_audio: bool) -> Au
 
     # A Matroska/WebM track DURATION tag is the track's end time, which includes its start offset;
     # the packets present are compared with the track's own length.
-    own_duration = duration
     start = _float(s.get("start_time")) or 0.0
+    track_start = 0.0
     if (
         duration is not None and duration_source == "stream_tag" and start > 0
         and set((container.format_name or "").split(",")) & {"matroska", "webm"}
     ):
-        own_duration = duration - start
+        track_start = start
     bitrate, bitrate_source, bitrate_note = _bitrate(
-        work, index, codec, declared_bitrate, own_duration, stream_duration_is_estimate,
+        work, index, codec, declared_bitrate, duration, stream_duration_is_estimate, track_start=track_start,
         measure=override is None and not (headers.data_extent and headers.data_extent.missing_bytes),
     )
 
@@ -965,14 +965,29 @@ def _close(a: int, b: int, tolerance: float = BITRATE_TOLERANCE) -> bool:
     return abs(a - b) <= tolerance * b
 
 
-def _duration_disagrees(work: _Work, index: int, packets: PacketMeasurement, declared: float | None) -> bool:
-    """Report when the packets present do not cover the declared duration. True when they do not."""
-    if declared is None or declared <= 0:
+def _declared_text(declared: float, track_start: float) -> str:
+    """The declared duration as the header gives it, with the track's own length when it starts late."""
+    if track_start > 0:
+        return (f"{declared:.3f} s (the track's end time; its audio starts at {track_start:.3f} s, so the track "
+                f"is {declared - track_start:.3f} s long)")
+    return f"{declared:.3f} s"
+
+
+def _duration_disagrees(
+    work: _Work, index: int, packets: PacketMeasurement, declared: float | None, track_start: float = 0.0
+) -> bool:
+    """Report when the packets present do not cover the declared duration. True when they do not.
+
+    ``track_start`` is taken off a declared figure that is the track's end time (Matroska/WebM), so
+    the packets are compared with the track's own length.
+    """
+    if declared is None or declared - track_start <= 0:
         return False
+    length = declared - track_start
     ratio = SPAN_TOLERANCE_RATIO if packets.from_timestamps else SUMMED_SPAN_TOLERANCE_RATIO
-    if abs(packets.seconds - declared) <= max(SPAN_TOLERANCE_SECONDS, ratio * declared):
+    if abs(packets.seconds - length) <= max(SPAN_TOLERANCE_SECONDS, ratio * length):
         return False
-    if packets.seconds < declared:
+    if packets.seconds < length:
         reading = "The file may be truncated, or its header may be wrong."
     else:
         reading = "The header or the packet timestamps may be wrong."
@@ -980,7 +995,7 @@ def _duration_disagrees(work: _Work, index: int, packets: PacketMeasurement, dec
         Issue(
             code="declared_duration_mismatch",
             message=(
-                f"The header declares a duration of {declared:.3f} s for audio stream {index}, but the audio "
+                f"The header declares a duration of {_declared_text(declared, track_start)} for audio stream {index}, but the audio "
                 f"packets present cover {packets.seconds:.3f} s. {reading} A deep decode check measures the "
                 "decoded length."
             ),
@@ -998,6 +1013,7 @@ def _bitrate(
     duration_is_estimate: bool,
     *,
     measure: bool,
+    track_start: float = 0.0,
 ) -> tuple[int | None, str, str | None]:
     """Choose the bitrate to show for one audio stream: (value, source, note).
 
@@ -1028,13 +1044,13 @@ def _bitrate(
 
     packets = work.packets(index) if measure and not duration_is_estimate else None
     if packets is not None and packets.bitrate_bps > 0:
-        disagrees = _duration_disagrees(work, index, packets, duration)
+        disagrees = _duration_disagrees(work, index, packets, duration, track_start)
         measured = packets.bitrate_bps
         if declared and _close(declared, measured, BITRATE_CONFIRM_TOLERANCE):
             return declared, "stream", None
         note = "Measured average: the total size of this stream's packets divided by the time they cover"
         note += (
-            f" ({packets.seconds:.3f} s of audio is present; the header declares {duration:.3f} s)."
+            f" ({packets.seconds:.3f} s of audio is present; the header declares {_declared_text(duration, track_start)})."
             if disagrees and duration is not None
             else "."
         )
