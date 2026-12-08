@@ -1,21 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { WaveformPeaks } from "../api";
+import { getWaveform, type WaveformPeaks } from "../api";
+import { prepareCanvas, useColourSchemeKey, useContentWidth, useDevicePixelRatio } from "../canvas";
 import { formatTime } from "../format";
 import {
   bucketRange,
   clamp,
-  contentX,
   followPlayhead,
-  normalizeSelection,
-  panView,
-  pinchView,
-  pointerTime,
   rangeExtrema,
   revealTime,
   timeTicks,
   timeToX,
-  wheelPanSeconds,
-  wheelZoomFactor,
   xToTime,
   zoomAnchor,
   zoomView,
@@ -23,11 +17,14 @@ import {
   type View,
 } from "../timeline";
 import type { Player } from "../usePlayer";
+import { useTimelineGestures, type TimelineLive, type ViewUpdate } from "../useTimelineGestures";
+import { chooseWaveform, detailRequest, servesView, type DetailRequest } from "../waveformDetail";
 
-/** A new view, or a function from the latest view to the next one (never a stale copy). */
-export type ViewUpdate = View | ((view: View) => View);
+export type { ViewUpdate };
 
 interface Props {
+  fileId: string;
+  /** Min/max buckets over the whole file. Finer data for the visible range is fetched as needed. */
   peaks: WaveformPeaks;
   duration: number;
   view: View;
@@ -42,13 +39,15 @@ interface Props {
    */
   onSelectionPreview: (selection: Selection | null | undefined) => void;
   onViewChange: (update: ViewUpdate) => void;
+  /** Told the resolution of the data being drawn, in samples per bucket (1 = individual samples). */
+  onResolutionChange?: (samplesPerBucket: number) => void;
 }
 
 const AXIS_HEIGHT = 24;
 const TICK_SPACING_PX = 96;
-const DRAG_THRESHOLD_PX = 3;
-/** A finger wobbles more than a mouse, and the first few pixels may be the start of a page scroll. */
-const TOUCH_DRAG_THRESHOLD_PX = 10;
+/** From this many pixels per sample the samples are joined by a line; from the second, each gets a dot. */
+const LINE_PX_PER_SAMPLE = 2;
+const DOT_PX_PER_SAMPLE = 8;
 
 interface Theme {
   font: string;
@@ -61,6 +60,8 @@ interface Theme {
   cursor: string;
   selection: string;
   selectionEdge: string;
+  /** Marks samples beyond full scale, which the lane cannot show at their true height. */
+  over: string;
 }
 
 function readTheme(element: Element): Theme {
@@ -77,6 +78,7 @@ function readTheme(element: Element): Theme {
     cursor: color("--wave-cursor"),
     selection: color("--wave-selection"),
     selectionEdge: color("--wave-selection-edge"),
+    over: color("--error"),
   };
 }
 
@@ -91,41 +93,67 @@ function channelLabel(index: number, channels: number): string {
   return `Ch ${index + 1}`;
 }
 
-/** Changes whenever the OS colour scheme flips, so canvases repaint in the new palette. */
-function useColourSchemeKey(): number {
-  const [key, setKey] = useState(0);
-  useEffect(() => {
-    const query = window.matchMedia("(prefers-color-scheme: dark)");
-    const bump = () => setKey((k) => k + 1);
-    query.addEventListener("change", bump);
-    return () => query.removeEventListener("change", bump);
-  }, []);
-  return key;
-}
+/**
+ * Exact min/max data for the visible range when the overview is too coarse for the zoom.
+ * One request at a time; while it is in flight only the latest wish is kept. If a request
+ * fails the overview stays on screen: coarser, but still the true minimum and maximum.
+ */
+function useWaveformDetail(fileId: string, overview: WaveformPeaks, view: View, width: number): WaveformPeaks | null {
+  const [detail, setDetail] = useState<WaveformPeaks | null>(null);
+  const detailRef = useRef(detail);
+  detailRef.current = detail;
+  const loader = useRef<{ busy: boolean; next: DetailRequest | null; controller: AbortController | null }>({
+    busy: false,
+    next: null,
+    controller: null,
+  });
+  const load = useRef<(request: DetailRequest) => void>(() => undefined);
+  load.current = (request: DetailRequest) => {
+    const state = loader.current;
+    if (state.busy) {
+      state.next = request;
+      return;
+    }
+    const controller = new AbortController();
+    state.busy = true;
+    state.controller = controller;
+    getWaveform(fileId, request, controller.signal)
+      .then((envelope) => {
+        if (!controller.signal.aborted) setDetail(envelope.analysis.results);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (state.controller !== controller) return; // superseded by a reset
+        state.busy = false;
+        state.controller = null;
+        const next = state.next;
+        state.next = null;
+        if (next) load.current(next);
+      });
+  };
 
-function useDevicePixelRatio(): number {
-  const [dpr, setDpr] = useState(() => window.devicePixelRatio || 1);
-  useEffect(() => {
-    const query = window.matchMedia(`(resolution: ${dpr}dppx)`);
-    const update = () => setDpr(window.devicePixelRatio || 1);
-    query.addEventListener("change", update);
-    return () => query.removeEventListener("change", update);
-  }, [dpr]);
-  return dpr;
-}
+  useLayoutEffect(() => {
+    const state = loader.current;
+    return () => {
+      state.controller?.abort();
+      state.controller = null;
+      state.busy = false;
+      state.next = null;
+      setDetail(null);
+    };
+  }, [fileId, overview]);
 
-/** Size a canvas's backing store for `width` x `height` CSS pixels; returns a context scaled to CSS pixels. */
-function prepareCanvas(canvas: HTMLCanvasElement, width: number, height: number, dpr: number): CanvasRenderingContext2D | null {
-  const pixelWidth = Math.max(1, Math.round(width * dpr));
-  const pixelHeight = Math.max(1, Math.round(height * dpr));
-  // Assigning width/height reallocates and clears the canvas: only do it when the size really changed.
-  if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
-  if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return null;
-  ctx.setTransform(pixelWidth / width, 0, 0, pixelHeight / height, 0, 0);
-  ctx.clearRect(0, 0, width, height);
-  return ctx;
+  useEffect(() => {
+    if (width <= 0) return;
+    const request = detailRequest(overview, view, width);
+    if (!request) return;
+    const current = detailRef.current;
+    if (current && servesView(current, view, width)) return;
+    const frame = requestAnimationFrame(() => load.current(request));
+    return () => cancelAnimationFrame(frame);
+  }, [fileId, overview, view, width]);
+
+  return detail;
 }
 
 /**
@@ -134,11 +162,22 @@ function prepareCanvas(canvas: HTMLCanvasElement, width: number, height: number,
  * drawn once per such change. The upper one holds the selection and the playhead
  * and is the only thing redrawn while audio plays.
  */
-export function Waveform({ peaks, duration, view, selection, player, onSelect, onSelectionPreview, onViewChange }: Props) {
+export function Waveform({
+  fileId,
+  peaks,
+  duration,
+  view,
+  selection,
+  player,
+  onSelect,
+  onSelectionPreview,
+  onViewChange,
+  onResolutionChange,
+}: Props) {
   const frameRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
-  const [width, setWidth] = useState(0);
+  const width = useContentWidth(frameRef);
   const [theme, setTheme] = useState<Theme | null>(null);
   const [ariaTime, setAriaTime] = useState(() => player.getTime());
   const colourScheme = useColourSchemeKey();
@@ -150,18 +189,12 @@ export function Waveform({ peaks, duration, view, selection, player, onSelect, o
   const live = useRef({ view, duration, width, selection, theme, height, dpr, playing: player.playing });
   live.current = { view, duration, width, selection, theme, height, dpr, playing: player.playing };
 
-  useLayoutEffect(() => {
-    const frame = frameRef.current;
-    if (!frame) return;
-    const observer = new ResizeObserver(([entry]) => {
-      // Whole CSS pixels, so drawing, the canvas's CSS size and pointer maths all use one width.
-      const next = entry ? Math.floor(entry.contentRect.width) : 0;
-      // A hidden view reports 0: keep the last drawing so it is there when the view returns.
-      if (next > 0) setWidth(next);
-    });
-    observer.observe(frame);
-    return () => observer.disconnect();
-  }, []);
+  // The data drawn: the overview, or finer buckets for the visible range once they have arrived.
+  const detail = useWaveformDetail(fileId, peaks, view, width);
+  const source = chooseWaveform(peaks, detail, view, Math.max(1, width));
+  useEffect(() => {
+    onResolutionChange?.(source.samples_per_bucket);
+  }, [onResolutionChange, source.samples_per_bucket]);
 
   useLayoutEffect(() => {
     if (canvasRef.current) setTheme(readTheme(canvasRef.current));
@@ -191,15 +224,20 @@ export function Waveform({ peaks, duration, view, selection, player, onSelect, o
       if (x + 4 + ctx.measureText(label).width <= width - 2) ctx.fillText(label, x + 4, AXIS_HEIGHT / 2);
     }
 
-    // One lane per channel: true min/max of the samples under each pixel column
-    for (let c = 0; c < peaks.channels; c++) {
-      const data = peaks.peaks[c];
+    // One lane per channel. Zoomed out, each pixel column shows the true minimum and maximum
+    // of the samples under it. Zoomed in far enough, the samples themselves are drawn.
+    const sr = source.sample_rate_hz;
+    const pxPerSample = width / Math.max(1e-12, (view.end - view.start) * sr);
+    const asSamples = source.samples_per_bucket === 1 && pxPerSample >= LINE_PX_PER_SAMPLE;
+    for (let c = 0; c < source.channels; c++) {
+      const data = source.peaks[c];
       if (!data) continue;
       const top = AXIS_HEIGHT + c * lane;
       const mid = top + lane / 2;
       const amp = lane / 2 - 6;
 
       ctx.strokeStyle = theme.zero;
+      ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(0, Math.round(mid) + 0.5);
       ctx.lineTo(width, Math.round(mid) + 0.5);
@@ -212,23 +250,56 @@ export function Waveform({ peaks, duration, view, selection, player, onSelect, o
         ctx.stroke();
       }
 
-      ctx.fillStyle = theme.fill;
-      for (let x = 0; x < width; x++) {
-        const t0 = xToTime(x, view, width);
-        const t1 = xToTime(x + 1, view, width);
-        if (t1 <= 0 || t0 >= duration) continue;
-        const [first, last] = bucketRange(t0, t1, peaks.sample_rate_hz, peaks.samples_per_bucket, peaks.bucket_count);
-        const ext = rangeExtrema(data.min, data.max, first, last);
-        if (!ext) continue;
-        const yTop = mid - clamp(ext.max, -1, 1) * amp;
-        const yBottom = mid - clamp(ext.min, -1, 1) * amp;
-        ctx.fillRect(x, yTop, 1, Math.max(1, yBottom - yTop));
+      if (asSamples) {
+        // Sample n sits at time n / rate. The straight lines only join neighbouring samples;
+        // they are not the reconstructed signal between them.
+        const n0 = Math.max(source.first_frame, Math.floor(view.start * sr) - 1);
+        const n1 = Math.min(source.first_frame + source.bucket_count, Math.ceil(view.end * sr) + 2);
+        ctx.strokeStyle = theme.fill;
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        for (let n = n0; n < n1; n++) {
+          const value = data.max[n - source.first_frame] as number;
+          const x = timeToX(n / sr, view, width);
+          const y = mid - clamp(value, -1, 1) * amp;
+          if (n === n0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        for (let n = n0; n < n1; n++) {
+          const value = data.max[n - source.first_frame] as number;
+          const over = value > 1 || value < -1;
+          if (!over && pxPerSample < DOT_PX_PER_SAMPLE) continue;
+          const x = timeToX(n / sr, view, width);
+          const y = mid - clamp(value, -1, 1) * amp;
+          ctx.fillStyle = over ? theme.over : theme.fill;
+          ctx.fillRect(x - 1.5, y - 1.5, 3, 3);
+        }
+      } else {
+        ctx.fillStyle = theme.fill;
+        const overs: number[] = [];
+        for (let x = 0; x < width; x++) {
+          const t0 = xToTime(x, view, width);
+          const t1 = xToTime(x + 1, view, width);
+          if (t1 <= 0 || t0 >= duration) continue;
+          const [first, last] = bucketRange(t0, t1, sr, source.samples_per_bucket, source.bucket_count, source.first_frame);
+          const ext = rangeExtrema(data.min, data.max, first, last);
+          if (!ext) continue;
+          const yTop = mid - clamp(ext.max, -1, 1) * amp;
+          const yBottom = mid - clamp(ext.min, -1, 1) * amp;
+          ctx.fillRect(x, yTop, 1, Math.max(1, yBottom - yTop));
+          if (ext.max > 1) overs.push(x, mid - amp - 3);
+          if (ext.min < -1) overs.push(x, mid + amp);
+        }
+        // Samples beyond full scale are drawn at the lane edge and flagged there, never scaled to fit.
+        ctx.fillStyle = theme.over;
+        for (let i = 0; i < overs.length; i += 2) ctx.fillRect(overs[i] as number, overs[i + 1] as number, 1, 3);
       }
 
       ctx.fillStyle = theme.axisText;
-      ctx.fillText(channelLabel(c, peaks.channels), 6, top + 12);
+      ctx.fillText(channelLabel(c, source.channels), 6, top + 12);
     }
-  }, [peaks, duration, view, width, height, lane, theme, dpr]);
+  }, [source, duration, view, width, height, lane, theme, dpr]);
 
   // ---------------------------------------------- overlay: selection + playhead
   const drawOverlay = useCallback(() => {
@@ -296,111 +367,12 @@ export function Waveform({ peaks, duration, view, selection, player, onSelect, o
   );
 
   // -------------------------------------------------------------- interaction
-  const xAt = useCallback((clientX: number) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return 0;
-    return contentX(clientX, canvas.getBoundingClientRect().left, canvas.clientLeft);
-  }, []);
-  const timeAt = useCallback(
-    (clientX: number) => pointerTime(xAt(clientX), live.current.view, live.current.width, live.current.duration),
-    [xAt],
-  );
-
-  const pointers = useRef(new Map<number, number>());
-  const drag = useRef<{ pointerId: number; startX: number; startTime: number; moved: boolean; slop: number } | null>(null);
-  const pinch = useRef<{ ids: [number, number]; startView: View; startXs: [number, number] } | null>(null);
-
-  const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (e.button !== 0) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    pointers.current.set(e.pointerId, xAt(e.clientX));
-    if (e.pointerType === "touch" && pointers.current.size === 2) {
-      // A second finger turns the gesture into pan/zoom; whatever the first finger had begun is dropped.
-      if (drag.current?.moved) onSelectionPreview(undefined);
-      drag.current = null;
-      const [a, b] = [...pointers.current.entries()] as [[number, number], [number, number]];
-      pinch.current = { ids: [a[0], b[0]], startView: live.current.view, startXs: [a[1], b[1]] };
-      return;
-    }
-    if (pointers.current.size > 1) return;
-    drag.current = {
-      pointerId: e.pointerId,
-      startX: e.clientX,
-      startTime: timeAt(e.clientX),
-      moved: false,
-      slop: e.pointerType === "touch" ? TOUCH_DRAG_THRESHOLD_PX : DRAG_THRESHOLD_PX,
-    };
-  };
-
-  const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (pointers.current.has(e.pointerId)) pointers.current.set(e.pointerId, xAt(e.clientX));
-    const p = pinch.current;
-    if (p) {
-      const x0 = pointers.current.get(p.ids[0]);
-      const x1 = pointers.current.get(p.ids[1]);
-      if (x0 !== undefined && x1 !== undefined) {
-        onViewChange(pinchView(p.startView, p.startXs, [x0, x1], live.current.width, live.current.duration));
-      }
-      return;
-    }
-    const d = drag.current;
-    if (!d || d.pointerId !== e.pointerId) return;
-    if (!d.moved && Math.abs(e.clientX - d.startX) < d.slop) return;
-    d.moved = true;
-    onSelectionPreview(normalizeSelection(d.startTime, timeAt(e.clientX), live.current.duration));
-  };
-
-  const onPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    pointers.current.delete(e.pointerId);
-    if (pinch.current) {
-      // The gesture ends when either finger lifts; the other finger must not seek or select.
-      if (pointers.current.size === 0) pinch.current = null;
-      return;
-    }
-    const d = drag.current;
-    if (!d || d.pointerId !== e.pointerId) return;
-    drag.current = null;
-    if (d.moved) {
-      // Only now does the selection take effect (and only now can it confine playback).
-      onSelect(normalizeSelection(d.startTime, timeAt(e.clientX), live.current.duration));
-      onSelectionPreview(undefined);
-    } else {
-      seek(timeAt(e.clientX));
-    }
-  };
-
-  const onPointerCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    // The browser took the gesture over (usually to scroll the page): leave the selection as it was.
-    pointers.current.delete(e.pointerId);
-    if (pointers.current.size === 0) pinch.current = null;
-    if (drag.current?.pointerId === e.pointerId) {
-      if (drag.current.moved) onSelectionPreview(undefined);
-      drag.current = null;
-    }
-  };
-
-  // Ctrl/⌘ + wheel zooms around the pointer; horizontal wheel pans. A plain vertical
-  // wheel is left alone so the page still scrolls. Needs a non-passive listener.
-  // Updates are functions of the latest view, so a burst of events adds up.
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const onWheel = (e: WheelEvent) => {
-      const { duration: d, width: w } = live.current;
-      if (e.ctrlKey || e.metaKey) {
-        e.preventDefault();
-        const x = xAt(e.clientX);
-        const factor = wheelZoomFactor(e.deltaY, e.deltaMode);
-        onViewChange((v) => zoomView(v, factor, pointerTime(x, v, w, d), d));
-      } else if (Math.abs(e.deltaX) > Math.abs(e.deltaY) || e.shiftKey) {
-        e.preventDefault();
-        const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-        onViewChange((v) => panView(v, wheelPanSeconds(delta, e.deltaMode, w, v), d));
-      }
-    };
-    canvas.addEventListener("wheel", onWheel, { passive: false });
-    return () => canvas.removeEventListener("wheel", onWheel);
-  }, [onViewChange, xAt]);
+  const { handlers } = useTimelineGestures(canvasRef, live as React.RefObject<TimelineLive>, {
+    onSeek: player.seek,
+    onSelect,
+    onSelectionPreview,
+    onViewChange,
+  });
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
     // Leave browser and system shortcuts alone (Ctrl +/- page zoom, Alt + Left to go back, ...).
@@ -451,10 +423,7 @@ export function Waveform({ peaks, duration, view, selection, player, onSelect, o
         aria-valuemax={Number(duration.toFixed(3))}
         aria-valuenow={Number(clamp(ariaTime, 0, duration).toFixed(3))}
         aria-valuetext={`${formatTime(clamp(ariaTime, 0, duration))} of ${formatTime(duration)}`}
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={onPointerUp}
-        onPointerCancel={onPointerCancel}
+        {...handlers}
         onDoubleClick={() => onSelect(null)}
         onKeyDown={onKeyDown}
       />

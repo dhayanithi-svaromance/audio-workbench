@@ -31,10 +31,25 @@ function seconds(value: number | null): string {
 
 export function bitDepthText(stream: TechnicalReport["audio_streams"][number]): string {
   if (stream.stored_bit_depth != null) {
-    return `${stream.stored_bit_depth}-bit ${stream.stored_sample_type ?? ""}`.trim();
+    const depth = `${stream.stored_bit_depth}-bit ${stream.stored_sample_type ?? ""}`.trim();
+    const valid = stream.valid_bits_per_sample;
+    return valid != null && valid !== stream.stored_bit_depth ? `${depth} (${valid} valid bits)` : depth;
   }
   return stream.compression === "lossy" ? "Not applicable (lossy codec)" : "Not declared";
 }
+
+const BITRATE_SOURCE: Record<TechnicalReport["audio_streams"][number]["bitrate_source"], string> = {
+  stream: "Declared by the stream's header, not measured from the audio.",
+  container: "Whole-file figure from the container (it includes container and tag overhead); the stream does not declare one.",
+  measured: "Measured: the total size of this stream's packets divided by its duration.",
+  unavailable: "The file does not declare a bitrate and none could be measured.",
+};
+
+const DURATION_SOURCE: Record<string, string> = {
+  stream: "from the stream",
+  stream_tag: "from a stream tag",
+  header: "from the container header",
+};
 
 function downloadJson(name: string, data: unknown) {
   const blob = new Blob([toReportJson(data)], { type: "application/json" });
@@ -65,7 +80,15 @@ export function TechnicalPanel({ file, waveform, decodeState = waveform ? "done"
   const rep = env.analysis.results;
   const c = rep.container;
   const ext = rep.extension_check;
-  const tags = Object.entries(rep.tags);
+  // Ogg (Vorbis, Opus, FLAC in Ogg) keeps its tags on the stream, so both places are shown.
+  const tags: [string, string, string][] = [
+    ...Object.entries(rep.tags).map(([key, value]): [string, string, string] => [key, value, "container"]),
+    ...rep.audio_streams.flatMap((s) =>
+      Object.entries(s.tags)
+        .filter(([key, value]) => rep.tags[key] !== value)
+        .map(([key, value]): [string, string, string] => [key, value, `stream ${s.index}`]),
+    ),
+  ];
 
   const exportReport = () => {
     // A list of complete result envelopes, each exactly as the service produced it.
@@ -100,7 +123,12 @@ export function TechnicalPanel({ file, waveform, decodeState = waveform ? "done"
           {c.format_long_name ?? MISSING} <code>{c.format_name}</code>
         </Row>
         <Row label="Detection score">{c.probe_score != null ? `${c.probe_score} / 100 (FFprobe)` : MISSING}</Row>
-        <Row label="Duration (container)">{seconds(c.duration_seconds)}</Row>
+        <Row label="Duration (container)">
+          {seconds(c.duration_seconds)}
+          {c.duration_is_estimate && (
+            <span className="note">Estimated by FFprobe from the bitrate, not read from the file. The decoded duration below is measured.</span>
+          )}
+        </Row>
         <Row label="Duration (decoded)">
           {waveform
             ? `${seconds(waveform.analysis.results.decoded_duration_seconds)} — ${formatCount(waveform.analysis.results.decoded_frames, "frame")}`
@@ -111,6 +139,20 @@ export function TechnicalPanel({ file, waveform, decodeState = waveform ? "done"
         <Row label="Start time">{c.start_time_seconds != null ? `${c.start_time_seconds.toFixed(6)} s` : MISSING}</Row>
         <Row label="Overall bitrate">{formatBitrate(c.overall_bitrate_bps)}</Row>
         <Row label="Streams">{c.stream_count}</Row>
+        {rep.data_size_check && (
+          <Row label="Audio data size">
+            {rep.data_size_check.declared_bytes != null
+              ? `${formatBytes(rep.data_size_check.present_bytes)} present of ${formatBytes(rep.data_size_check.declared_bytes)} declared`
+              : `${formatBytes(rep.data_size_check.present_bytes)} present; the header does not declare a size`}
+            {rep.data_size_check.missing_bytes > 0 && (
+              <span className="note">
+                {formatBytes(rep.data_size_check.missing_bytes)} missing
+                {rep.data_size_check.missing_seconds != null ? ` (${rep.data_size_check.missing_seconds.toFixed(3)} s of audio)` : ""}: the file
+                is shorter than its own header says.
+              </span>
+            )}
+          </Row>
+        )}
       </Table>
 
       {rep.audio_streams.map((s) => (
@@ -130,16 +172,30 @@ export function TechnicalPanel({ file, waveform, decodeState = waveform ? "done"
             <code>{s.decoder_sample_format ?? MISSING}</code>
             <span className="note">What FFmpeg's decoder produces; not the precision of the original recording.</span>
           </Row>
-          <Row label="Bitrate (declared)">
+          <Row label={s.bitrate_source === "measured" ? "Bitrate (measured)" : "Bitrate (declared)"}>
             {formatBitrate(s.bitrate_bps)}
-            <span className="note">
-              As reported by FFprobe from the file's headers, not measured from the audio. For variable-bitrate files it
-              can differ from the true average.
-            </span>
-            {s.bitrate_source === "container" && <span className="note">Taken from the container; the stream does not declare one.</span>}
+            <span className="note">{BITRATE_SOURCE[s.bitrate_source]}</span>
+            {s.nominal_bitrate_bps != null && s.nominal_bitrate_bps !== s.bitrate_bps && (
+              <span className="note">The header declares {formatBitrate(s.nominal_bitrate_bps)} as a nominal figure.</span>
+            )}
+            {s.bitrate_note && <span className="note">{s.bitrate_note}</span>}
             <span className="note">Constant/variable mode is not reported by FFprobe and is not inferred.</span>
           </Row>
-          <Row label="Stream duration">{seconds(s.duration_seconds)}</Row>
+          {s.decoder_override && (
+            <Row label="Decoder correction">
+              <code>{s.decoder_override}</code>
+              <span className="note">FFmpeg misreads this header, so the service decodes with this decoder instead (see the findings).</span>
+            </Row>
+          )}
+          <Row label="Stream duration">
+            {seconds(s.duration_seconds)}
+            {s.duration_seconds != null && s.duration_source && (
+              <span className="note">
+                Read {DURATION_SOURCE[s.duration_source] ?? s.duration_source}
+                {s.duration_is_estimate ? "; estimated by FFprobe from the bitrate" : ""}.
+              </span>
+            )}
+          </Row>
         </Table>
       ))}
 
@@ -164,13 +220,14 @@ export function TechnicalPanel({ file, waveform, decodeState = waveform ? "done"
       <section className="card">
         <h3>Metadata tags</h3>
         {tags.length === 0 ? (
-          <p className="muted">No container-level tags.</p>
+          <p className="muted">No tags on the container or on the audio streams.</p>
         ) : (
           <table className="facts">
             <tbody>
-              {tags.map(([key, value]) => (
-                <Row key={key} label={key}>
+              {tags.map(([key, value, where]) => (
+                <Row key={`${where}:${key}`} label={key}>
                   {value}
+                  {where !== "container" && <span className="note">Stored on {where}.</span>}
                 </Row>
               ))}
             </tbody>

@@ -434,14 +434,16 @@ button.file-name {
 /* Both canvases are taken out of the flow: their pixel width must follow the frame,
    never hold it open when the window gets narrower. */
 .waveform,
-.waveform-overlay {
+.waveform-overlay,
+.spectrogram-canvas {
   position: absolute;
   top: 0;
   left: 0;
   display: block;
   border-radius: calc(var(--radius) - 1px);
 }
-.waveform {
+.waveform,
+.spectrogram-canvas {
   cursor: crosshair;
   touch-action: pan-y;
 }
@@ -603,6 +605,125 @@ input[type="number"] {
   background: none;
   padding: 0;
   white-space: nowrap;
+}
+
+/* ------------------------------------------------------------ background jobs */
+.job {
+  display: grid;
+  gap: 0.35rem;
+}
+.job-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.3rem 0.8rem;
+}
+.job-detail {
+  flex: 1 1 12rem;
+  font-variant-numeric: tabular-nums;
+}
+.job-bar {
+  width: 100%;
+  height: 0.5rem;
+  accent-color: var(--accent);
+}
+.button-quiet {
+  font: inherit;
+  font-size: 0.85rem;
+  color: var(--text);
+  background: none;
+  border: 1px solid var(--field-border);
+  border-radius: var(--radius);
+  padding: 0.15rem 0.6rem;
+  cursor: pointer;
+}
+.button-quiet:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.button-quiet:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+.issue .button-quiet {
+  grid-column: 2;
+  justify-self: start;
+}
+
+/* --------------------------------------------------------------- spectrogram */
+.lane-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.2rem 0.8rem;
+  margin-top: 0.3rem;
+}
+.spectrogram {
+  display: grid;
+  gap: 0.35rem;
+}
+/* The picture has its own dark ground in both colour schemes, like the level scale it uses. */
+.spectrogram-frame {
+  background: #000004;
+}
+.spectrogram-readout {
+  min-height: 1.3em;
+  font-variant-numeric: tabular-nums;
+}
+.spectrogram-pending {
+  display: grid;
+  align-content: center;
+  gap: 0.5rem;
+  min-height: 6rem;
+  padding: 0.8rem;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+}
+.spectrogram-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.6rem 1.1rem;
+  font-size: 0.88rem;
+}
+.spectrogram-controls label {
+  display: grid;
+  gap: 0.2rem;
+  color: var(--muted);
+}
+.spectrogram-controls select {
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--field-border);
+  border-radius: var(--radius);
+  padding: 0.25rem 0.4rem;
+  max-width: 100%;
+}
+.spectrogram-controls input[type="range"] {
+  width: 9.5rem;
+  accent-color: var(--accent);
+}
+.spectrogram-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.spectrogram-legend-bar {
+  display: inline-block;
+  width: 7rem;
+  height: 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+}
+.method summary {
+  cursor: pointer;
+  font-size: 0.88rem;
+  color: var(--muted);
+}
+.method p {
+  margin: 0.5rem 0;
 }
 
 @media (prefers-reduced-motion: no-preference) {

@@ -193,7 +193,7 @@ export function pinchView(
 
 /**
  * Half-open range of peak buckets [first, last) that overlap the time span [t0, t1).
- * Bucket i covers frames [i * samplesPerBucket, (i + 1) * samplesPerBucket).
+ * Bucket i covers frames [firstFrame + i * samplesPerBucket, firstFrame + (i + 1) * samplesPerBucket).
  */
 export function bucketRange(
   t0: number,
@@ -201,10 +201,10 @@ export function bucketRange(
   sampleRate: number,
   samplesPerBucket: number,
   bucketCount: number,
+  firstFrame = 0,
 ): [number, number] {
-  const secondsPerBucket = samplesPerBucket / sampleRate;
-  const first = clamp(Math.floor(t0 / secondsPerBucket + 1e-9), 0, bucketCount);
-  const last = clamp(Math.ceil(t1 / secondsPerBucket - 1e-9), first, bucketCount);
+  const first = clamp(Math.floor((t0 * sampleRate - firstFrame) / samplesPerBucket + 1e-9), 0, bucketCount);
+  const last = clamp(Math.ceil((t1 * sampleRate - firstFrame) / samplesPerBucket - 1e-9), first, bucketCount);
   return [first, last];
 }
 
