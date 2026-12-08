@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { durationSummary } from "./summary";
+import { durationSummary, playableUrl } from "./summary";
 
 describe("header duration", () => {
   it("labels the container figure as unverified while the decode is pending", () => {
@@ -22,5 +22,20 @@ describe("header duration", () => {
   it("shows nothing rather than a guess when the container declares no duration", () => {
     expect(durationSummary("pending", null, null)).toEqual({ label: "Duration (measuring…)", seconds: null });
     expect(durationSummary("failed", null, null)).toEqual({ label: "Duration", seconds: null });
+  });
+});
+
+describe("when audio is requested", () => {
+  const url = "/api/files/a/playback";
+  it("only for a file with decoded samples whose view is shown", () => {
+    expect(playableUrl(true, true, url)).toBe(url);
+  });
+  it("never for a file without decoded samples: there is nothing to play and no proxy to build", () => {
+    // The reported case: a zero-sample file still requested its playback proxy.
+    expect(playableUrl(true, false, url)).toBeNull();
+  });
+  it("not while the view is hidden behind another file", () => {
+    expect(playableUrl(false, true, url)).toBeNull();
+    expect(playableUrl(false, false, url)).toBeNull();
   });
 });

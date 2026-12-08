@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { getWaveform, type Envelope, type OpenedFile, type WaveformPeaks } from "../api";
-import { formatBitrate, formatBytesShort, formatChannels, formatCount, formatSampleRate, formatTime, MISSING } from "../format";
-import { decimalsForDuration, formatInterval } from "../format";
-import { durationSummary, type DecodeState } from "../summary";
+import { formatBitrate, formatBytesShort, formatChannels, formatCount, formatDuration, formatInterval, formatSampleRate, MISSING } from "../format";
+import { durationSummary, playableUrl, type DecodeState } from "../summary";
 import { fullView, type Selection, type View } from "../timeline";
 import { usePlayer } from "../usePlayer";
 import { Issues } from "./Issues";
@@ -72,8 +71,7 @@ export function FileView({ file, tab, active = true }: Props) {
   const hasSamples = peaks !== null && peaks.decoded_frames > 0 && duration > 0;
   const decodeState: DecodeState = !stream ? "none" : wave.status === "loading" ? "pending" : wave.status === "ready" ? "done" : "failed";
   const durationCell = durationSummary(decodeState, peaks ? duration : null, rep.container.duration_seconds);
-  // Audio is only requested for a file with decoded samples, and only while its view is shown.
-  const player = usePlayer(active && hasSamples ? file.playback.url : null, selection, loop);
+  const player = usePlayer(playableUrl(active, hasSamples, file.playback.url), selection, loop);
   const issues = [
     ...file.technical.analysis.errors,
     ...file.technical.analysis.warnings,
@@ -110,7 +108,7 @@ export function FileView({ file, tab, active = true }: Props) {
           </div>
           <div>
             <dt>{durationCell.label}</dt>
-            <dd>{formatTime(durationCell.seconds, decimalsForDuration(durationCell.seconds))}</dd>
+            <dd>{formatDuration(durationCell.seconds)}</dd>
           </div>
           <div>
             <dt>Size</dt>
