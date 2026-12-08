@@ -450,7 +450,7 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _wait_for_health(port: int, proc: subprocess.Popen, seconds: float = 20.0) -> dict:
+def _wait_for_health(port: int, proc: subprocess.Popen, seconds: float = 60.0) -> dict:
     import urllib.request
 
     deadline = time.monotonic() + seconds
@@ -488,7 +488,7 @@ def test_serve_stops_cleanly_and_removes_its_workspace(tmp_path, media, sig):
         workspaces = list((tmp_path / "ws").iterdir())
         assert len(workspaces) == 1 and any(p.is_dir() for p in workspaces[0].iterdir())
         proc.send_signal(getattr(signal, sig))
-        code = proc.wait(timeout=10)
+        code = proc.wait(timeout=30)  # generous for a busy CI runner; it normally stops within 2 s
         # The server stops in order either way; after Ctrl-C or TERM it then reports the signal (130 or the signal itself).
         assert code == 0 if sig == "SIGHUP" else code in (0, 130, 143, -signal.SIGTERM), code
         assert list((tmp_path / "ws").iterdir()) == []
@@ -600,3 +600,36 @@ def test_report_is_not_written_over_a_file_the_scan_turned_out_to_read(tmp_path,
     assert failed is True and sha256_file(master) == before
     assert "one of the files this scan read" in captured.err
     assert json.loads(captured.out)["files"][0]["relative_path"] == "link.wav"  # the result is not lost
+
+
+def test_json_on_the_terminal_cannot_reorder_or_control_what_is_shown(tmp_path, media, capsys):
+    name = "bidi_‮gnp.flac"
+    path = tmp_path / name
+    shutil.copy(media["flac"], path)
+    code, out, err = run(capsys, "probe", "--no-hash", "--json", str(path))
+    assert code == 0
+    assert "‮" not in out and "\\u202e" in out
+    assert json.loads(out)["source"]["file_name"] == name  # same data, only written safely
+    tamil = tmp_path / "பாடல்.flac"
+    shutil.copy(media["flac"], tamil)
+    code, out, err = run(capsys, "probe", "--no-hash", "--json", str(tamil))
+    assert "பாடல்.flac" in out  # ordinary text stays readable
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="needs /dev/full")
+@pytest.mark.parametrize("command", [["probe", "--json"], ["probe"]])
+def test_a_report_that_could_not_be_written_is_a_failure(media, command):
+    with open("/dev/full", "w") as full:
+        proc = subprocess.run(
+            [sys.executable, "-m", "audio_workbench.cli", *command, "--no-hash", str(media["flac"])],
+            stdout=full, stderr=subprocess.PIPE, timeout=120,
+        )
+    err = proc.stderr.decode()
+    assert proc.returncode == 1, err
+    assert "could not write to standard output" in err and "Traceback" not in err and "Exception ignored" not in err
+
+
+def test_a_folder_given_as_dot_is_named(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    code, out, err = run(capsys, "probe", ".")
+    assert code == 1 and err.startswith("error: .: ")

@@ -189,7 +189,8 @@ def _tool_lines(text: str, name: str) -> tuple[list[str], list[str]]:
     name = name_in_messages(name)
     errors: list[str] = []
     warnings: list[str] = []
-    for line in text.splitlines():
+    # Only "\n" ends a log line: a file name in the message may itself contain "\r" or other breaks.
+    for line in text.split("\n"):
         match = _LOG_LINE.match(line.strip())
         if not match:
             continue  # banner noise or "Last message repeated N times"

@@ -67,6 +67,14 @@ def term_safe(text: object) -> str:
     return _UNSAFE_FOR_TERMINAL.sub(show, display_text(str(text)))
 
 
+_UNSAFE_IN_JSON = re.compile("[\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
+def terminal_safe_json(text: str) -> str:
+    """JSON text with DEL, C1 controls and bidi overrides written as \\uNNNN escapes (same data)."""
+    return _UNSAFE_IN_JSON.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
+
+
 def _err(message: str) -> None:
     print(f"error: {term_safe(message)}", file=sys.stderr)
 
@@ -83,7 +91,8 @@ def _cmd_probe(args: argparse.Namespace) -> int:
     except (ProbeError, OSError, MediaToolError) as exc:
         reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
         # FFprobe's own message already starts with the name; say it once.
-        _err(f"{path.name}: {reason.removeprefix(name_in_messages(path.name) + ': ')}")
+        label = path.name or str(args.file)  # "." and "/" have no name of their own
+        _err(f"{label}: {reason.removeprefix(name_in_messages(label) + ': ')}")
         return EXIT_FAILED
 
     # The documented result envelope is the top-level object; the decode check is added to it.
@@ -111,7 +120,7 @@ def _cmd_probe(args: argparse.Namespace) -> int:
                 out["decode_check"] = wf.analysis.model_dump(mode="json", exclude={"results": {"peaks"}})
                 failed = failed or bool(wf.analysis.errors)
     if args.json:
-        print(json.dumps(out, indent=2, ensure_ascii=False))
+        print(terminal_safe_json(json.dumps(out, indent=2, ensure_ascii=False)))
     else:
         _print_human(out)
     return EXIT_FAILED if failed else EXIT_OK
@@ -281,6 +290,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         return EXIT_USAGE
 
     def progress(i: int, rec: ScanRecord) -> None:
+        announce_interrupt()
         if not args.quiet:
             mark = "ok " if rec.status == "ok" else "ERR"
             detail = f"  ({term_safe(rec.error)})" if rec.error else ""
@@ -288,14 +298,21 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
     # Ctrl-C asks the scan to stop and keeps what is finished; a second Ctrl-C aborts outright.
     interrupted = threading.Event()
+    announced = threading.Event()
     previous_handler = None
+
+    def announce_interrupt() -> None:
+        # Printed from the main flow, never from the signal handler: a handler that writes to stderr
+        # while the main thread is inside a print to stderr raises "reentrant call".
+        if interrupted.is_set() and not announced.is_set():
+            announced.set()
+            print("\ninterrupted: stopping; the files finished so far are kept (press Ctrl-C again to abort)",
+                  file=sys.stderr)
 
     def on_interrupt(signum: int, frame: object) -> None:
         if interrupted.is_set():
             raise KeyboardInterrupt
         interrupted.set()
-        print("\ninterrupted: stopping; the files finished so far are kept (press Ctrl-C again to abort)",
-              file=sys.stderr)
 
     if threading.current_thread() is threading.main_thread():
         previous_handler = signal.signal(signal.SIGINT, on_interrupt)
@@ -316,6 +333,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     finally:
         if previous_handler is not None:
             signal.signal(signal.SIGINT, previous_handler)
+    announce_interrupt()
 
     write_failed = _write_reports(report, outputs, force=args.force)
     s = report.summary
@@ -334,7 +352,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         file=sys.stderr,
     )
     if not outputs:
-        print(scan_to_json(report))
+        print(terminal_safe_json(scan_to_json(report)))
     if report.cancelled:
         return EXIT_INTERRUPTED
     return EXIT_FAILED if write_failed else EXIT_OK
@@ -409,8 +427,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     print(f"Audio Workbench {__version__} -> http://{host}:{args.port}", file=sys.stderr)
     if not app.state.ui_available:
         print(
-            "note: the web UI has not been built, so only the API is served. To build it: "
-            "cd frontend && npm ci && npm run build",
+            "note: no built web UI was found, so only the API is served. From a source checkout, build it with "
+            "'cd frontend && npm ci && npm run build'; for an installed copy, set AWB_STATIC_DIR to a built "
+            "frontend/dist folder",
             file=sys.stderr,
         )
     sys.setswitchinterval(SERVE_SWITCH_INTERVAL_SECONDS)
@@ -504,7 +523,9 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     _make_output_robust()
     try:
-        return args.func(args)
+        code = args.func(args)
+        sys.stdout.flush()  # a full disk must not pass for a written report
+        return code
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
         return EXIT_INTERRUPTED
@@ -513,6 +534,15 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.close()
         except OSError:
             pass
+        return EXIT_FAILED
+    except OSError as exc:
+        if exc.filename is not None:  # not a write to standard output
+            raise
+        _err(f"could not write to standard output: {exc.strerror or type(exc).__name__}")
+        # Drop what is still buffered, so the exit does not try (and fail) to write it again.
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        os.close(devnull)
         return EXIT_FAILED
 
 

@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 
 import numpy as np
 import pytest
@@ -253,16 +254,18 @@ def test_closing_a_file_cancels_its_running_job_and_removes_everything(tmp_path,
         jobs, ws = client.app.state.jobs, client.app.state.workspace
         job = ensure(client, fid, "decode").json()["job"]
         folder = ws.root / fid
-        for _ in range(2000):  # wait until the decoder is really writing
+        deadline = time.monotonic() + 60  # a deadline, not a count: a loaded machine is slower, not wrong
+        while time.monotonic() < deadline:  # wait until the decoder is really writing
             if list(folder.glob("pcm.*.partial")) and jobs.get(job["id"])["progress"]:
                 break
-            jobs._changed.acquire(); jobs._changed.wait(0.01); jobs._changed.release()
+            jobs._changed.acquire(); jobs._changed.wait(0.05); jobs._changed.release()
         assert jobs.get(job["id"])["state"] == "running"
         assert client.delete(f"/api/files/{fid}").status_code == 204
-        for _ in range(500):  # the worker releases its lease, then the folder goes
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:  # the worker releases its lease, then the folder goes
             if not folder.exists():
                 break
-            jobs._changed.acquire(); jobs._changed.wait(0.01); jobs._changed.release()
+            jobs._changed.acquire(); jobs._changed.wait(0.05); jobs._changed.release()
         assert not folder.exists()
         assert jobs.list(file_id=fid)["jobs"] == [] or jobs.list(file_id=fid)["jobs"][0]["state"] == "cancelled"
     assert not ws.root.exists()
