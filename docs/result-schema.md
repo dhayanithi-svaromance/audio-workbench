@@ -288,7 +288,7 @@ Draw from the header, not from the request: columns are aligned to a fixed grid,
 
 A cell is the maximum of the codes of the frames and bins it covers. A band shows the bins whose centre frequency lies in it, or the single nearest bin when it is narrower than a bin. Nothing is averaged or interpolated.
 
-The service keeps the two most recently used spectrograms per file. An older one must be requested again with a job. A tile request for a spectrogram whose stored files can no longer be read answers `409 spectrogram_not_started`, and the service forgets that spectrogram, so the next job request computes it again. The web UI requests a spectrogram again by itself, once, when a tile or the spectrogram description answers `spectrogram_not_started` or `spectrogram_pending`; if it is lost again before a tile loads, the error is shown instead. The decoded audio is handled the same way: a waveform request whose cache files can no longer be read answers `409 decode_not_started`, the service forgets the cache, and the web UI requests the decode again once.
+The service keeps the two most recently used spectrograms per file. An older one must be requested again with a job. A tile request for a spectrogram whose stored files can no longer be read answers `409 spectrogram_not_started`, and the service forgets that spectrogram, so the next job request computes it again. The web UI requests a spectrogram again by itself, once, when a tile or the spectrogram description answers `spectrogram_not_started` or `spectrogram_pending`; if it is lost again before a tile loads, the error is shown instead. The decoded audio is handled the same way. Every request and job that needs it first checks that its cache files are still there with their full size. If they are not, the service forgets the cache: requests answer `409 decode_not_started`, a proxy or spectrogram job fails with `decode_not_started`, and the next decode request decodes again. The web UI then requests the decode again by itself, once, whichever of these told it (the waveform, a zoomed waveform, a spectrogram tile or description, or a failed job). Pressing Try again always starts a real attempt.
 
 ### Errors
 
@@ -298,7 +298,7 @@ Every error from an `/api` route has the same JSON body:
 { "detail": "The decode of this file is still being prepared.", "code": "decode_pending", "job": { } }
 ```
 
-`detail` is a sentence for the user, `code` is stable, and `job` is the job that is producing or failed to produce what was asked for, or `null`. There is one exception: a request whose `Host` header is not a loopback name is answered `400` with a plain-text body. An unexpected internal error is answered `500 internal_error` with the usual body; its details go to the service log, never to the client.
+`detail` is a sentence for the user, `code` is stable, and `job` is the job that is producing or failed to produce what was asked for, or `null`. There is one exception: a request whose `Host` header is not a loopback name is answered `400` with a plain-text body, once it has passed the cross-origin and body-size checks above (which can refuse it first, with their own codes). An unexpected internal error is answered `500 internal_error` with the usual body; its details go to the service log, never to the client.
 
 | Status | Codes |
 |---|---|
@@ -331,6 +331,7 @@ Codes a failed job can carry in `error.code`:
 | `decoder_killed` | FFmpeg was ended by a signal from outside the job (for example the out-of-memory killer) before it finished. Not a fault of the file; ask again to retry. A cancel that stops FFmpeg ends the job as `cancelled` instead. |
 | `decoder_output_invalid` | FFmpeg's output was not the expected sample stream. |
 | `decode_required` | A proxy or spectrogram job ran without a decode. |
+| `decode_not_started` | A proxy or spectrogram job found the decoded audio gone or damaged; the service has forgotten it, so the next decode request decodes again. |
 | `proxy_unsupported`, `proxy_failed` | More than 8 channels, or FFmpeg could not encode the proxy. |
 | `cache_unreadable` | A cache file is shorter than expected. |
 | `media_tool_unavailable` | FFmpeg could not be started. |
