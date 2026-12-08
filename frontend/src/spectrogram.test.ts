@@ -51,7 +51,7 @@ describe("level codes", () => {
 
   it("never prints a number for the floor or the ceiling", () => {
     expect(formatLevel(0)).toBe("below −150 dBFS");
-    expect(formatLevel(255)).toBe("+8.75 dBFS or more");
+    expect(formatLevel(255)).toBe("+8.4 dBFS or more"); // round(16 log10 P) + 241 = 255 from +8.4375 dBFS up
     expect(formatLevel(241)).toBe("0.0 dBFS");
     expect(formatLevel(231)).toBe("−6.3 dBFS");
     expect(formatLevel(244)).toBe("+1.9 dBFS");

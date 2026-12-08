@@ -35,6 +35,8 @@ export function useEnsured(fileId: string, kind: JobKind, params: Record<string,
   }));
   const [attempt, setAttempt] = useState(0);
   const jobRef = useRef<Job | null>(null);
+  const keyRef = useRef(key);
+  keyRef.current = key;
 
   useEffect(() => {
     if (!enabled) {
@@ -46,6 +48,10 @@ export function useEnsured(fileId: string, kind: JobKind, params: Record<string,
     setState({ step: { status: "working", job: null }, key });
     ensureReady(fileId, kind, JSON.parse(key) as Record<string, unknown>, {
       signal: controller.signal,
+      // Parameters changed before the service answered: the job it started is not wanted any more.
+      onAbandoned: (job) => {
+        if (keyRef.current !== key) void cancelJob(job.id).catch(() => undefined);
+      },
       onJob: (job) => {
         jobRef.current = job;
         if (job && !isTerminal(job.state) && !controller.signal.aborted) setState({ step: { status: "working", job }, key });

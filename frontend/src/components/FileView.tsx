@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { getSpectrogramInfo, getWaveform, type Envelope, type OpenedFile, type SpectrogramInfo, type WaveformPeaks } from "../api";
+import { ApiError, getSpectrogramInfo, getWaveform, type Envelope, type OpenedFile, type SpectrogramInfo, type WaveformPeaks } from "../api";
 import { formatBitrate, formatBytesShort, formatChannels, formatCount, formatDuration, formatSampleRate, MISSING } from "../format";
-import { defaultNFft, formatFrequency } from "../spectrogram";
+import { defaultNFft, formatFrequency, isGone } from "../spectrogram";
 import { durationSummary, playableUrl, type DecodeState } from "../summary";
 import { fullView, type Selection, type View } from "../timeline";
 import { useEnsured } from "../useEnsured";
@@ -141,6 +141,10 @@ export function FileView({ file, tab, active = true }: Props) {
       .then((info) => setSpectrogramState({ status: "ready", key: spectrogramKey, envelope: info }))
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
+        if (err instanceof ApiError && isGone(err)) {
+          spectrogram.retry(); // evicted since it was made: compute it again rather than show a dead end
+          return;
+        }
         const message = err instanceof Error ? err.message : "The spectrogram could not be loaded.";
         setSpectrogramState({ status: "error", key: spectrogramKey, message });
       });

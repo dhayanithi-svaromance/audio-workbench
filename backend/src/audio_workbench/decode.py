@@ -508,6 +508,16 @@ def decode_audio(
         raise DecodeError(
             f"Decoding did not finish within the {timeout_seconds:.0f} s time limit and was stopped.", "decode_timeout"
         )
+    if stats.returncode is not None and stats.returncode < 0:
+        # FFmpeg was ended by a signal: a cancel, or something outside (the out-of-memory killer, a
+        # user). Either way the stream was not read to its end, and that says nothing about the file.
+        if should_cancel is not None and should_cancel():
+            raise Cancelled("decode cancelled")
+        raise DecodeError(
+            f"The decoder (FFmpeg) was stopped by signal {-stats.returncode} before it finished, so the audio was "
+            "not fully read. This is not a fault of the file; try again.",
+            "decoder_killed",
+        )
     sample_rate = stats.sample_rate_hz or stream.sample_rate_hz or 0
     channels = stats.channels or stream.channels or 0
     return DecodeResult(

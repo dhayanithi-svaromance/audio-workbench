@@ -93,19 +93,34 @@ export async function ensureReady(
   fileId: string,
   kind: JobKind,
   params: Record<string, unknown>,
-  options: { signal?: AbortSignal; onJob?: (job: Job | null) => void; intervalMs?: number } = {},
+  options: {
+    signal?: AbortSignal;
+    onJob?: (job: Job | null) => void;
+    /** A job the service started for a request that was aborted before its answer arrived. */
+    onAbandoned?: (job: Job) => void;
+    intervalMs?: number;
+  } = {},
 ): Promise<Outcome> {
-  const { signal, onJob, intervalMs = POLL_INTERVAL_MS } = options;
+  const { signal, onJob, onAbandoned, intervalMs = POLL_INTERVAL_MS } = options;
+  const aborted = () => signal?.reason ?? new DOMException("Aborted", "AbortError");
   let restarts = 0;
   for (;;) {
+    if (signal?.aborted) throw aborted();
     let first: EnsureResponse;
     try {
-      first = await ensureJob(fileId, kind, params, signal);
+      // Not aborted with the caller: once sent, the request may already have started a job, and
+      // only its answer says which one, so that a job nobody waits for can be cancelled.
+      first = await ensureJob(fileId, kind, params);
     } catch (err) {
+      if (signal?.aborted) throw aborted();
       if (err instanceof ApiError && err.status !== 0 && err.status < 500) {
         return { status: "failed", code: err.code ?? "request_failed", message: err.message };
       }
       throw err;
+    }
+    if (signal?.aborted) {
+      if (first.job && !isTerminal(first.job.state)) onAbandoned?.(first.job);
+      throw aborted();
     }
     if (first.ready || !first.job) {
       onJob?.(first.job);

@@ -507,3 +507,37 @@ def test_64_bit_float_beyond_32_bit_range_is_not_called_nan_or_infinity(tmp_path
     warning = next(w for w in wf.analysis.warnings if w.code == "non_finite_samples")
     assert "beyond ±3.4e38" in warning.message and "64-bit" in warning.message
     assert "are not finite numbers (NaN or infinity;" not in warning.message
+
+
+def _long_flac(tmp_path):
+    path = tmp_path / "long.flac"
+    ffmpeg("-f", "lavfi", "-i", "sine=440:r=48000:d=120", "-ac", "2", "-c:a", "flac", str(path))
+    return path
+
+
+def test_a_decoder_killed_from_outside_is_a_failure_not_a_short_file(tmp_path):
+    """A kill that is not a cancel must not turn into a cached, 'truncated' decode."""
+    import signal
+
+    def kill_soon(proc):
+        threading.Timer(0.05, proc.send_signal, args=(signal.SIGKILL,)).start()
+
+    path = _long_flac(tmp_path)
+    with pytest.raises(DecodeError) as err:
+        decode_audio(path, probe_file(path), on_process=kill_soon, on_chunk=lambda c: time.sleep(0.02))
+    assert err.value.code == "decoder_killed" and "not a fault of the file" in str(err.value)
+
+
+def test_a_cancel_that_kills_the_decoder_is_still_a_cancel(tmp_path):
+    path = _long_flac(tmp_path)
+    cancelled = threading.Event()
+
+    def kill_soon(proc):
+        def stop():
+            cancelled.set()
+            proc.kill()
+        threading.Timer(0.05, stop).start()
+
+    with pytest.raises(Cancelled):
+        decode_audio(path, probe_file(path), on_process=kill_soon, should_cancel=cancelled.is_set,
+                     on_chunk=lambda c: time.sleep(0.02))

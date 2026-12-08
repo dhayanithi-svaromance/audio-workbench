@@ -146,6 +146,35 @@ describe("ensureReady", () => {
   });
 });
 
+describe("a request abandoned before its answer", () => {
+  it("hands over the job the service started, so it can be cancelled", async () => {
+    const controller = new AbortController();
+    let answer: (r: Response) => void = () => undefined;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => (answer = resolve))));
+    const abandoned: string[] = [];
+    const pending = ensureReady("f1", "spectrogram", { n_fft: 512 }, { signal: controller.signal, onAbandoned: (j) => abandoned.push(j.id) });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    controller.abort(); // the user picked another window size
+    answer(json(202, { ready: false, job: job("queued") }));
+    const error = await pending.catch((e: unknown) => e);
+    expect((error as DOMException).name).toBe("AbortError");
+    expect(abandoned).toEqual(["j1"]);
+  });
+
+  it("hands over nothing when no job was needed", async () => {
+    const controller = new AbortController();
+    let answer: (r: Response) => void = () => undefined;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => (answer = resolve))));
+    const abandoned: string[] = [];
+    const pending = ensureReady("f1", "spectrogram", {}, { signal: controller.signal, onAbandoned: (j) => abandoned.push(j.id) });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    controller.abort();
+    answer(json(200, { ready: true, job: null }));
+    await pending.catch(() => undefined);
+    expect(abandoned).toEqual([]);
+  });
+});
+
 describe("job helpers", () => {
   it("knows which states are final", () => {
     expect((["queued", "running", "succeeded", "failed", "cancelled"] as JobState[]).map(isTerminal)).toEqual([

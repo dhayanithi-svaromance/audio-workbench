@@ -18,6 +18,7 @@ import {
   yToFrequency,
   type FrequencyScale,
   type TileMeta,
+  isGone,
 } from "../spectrogram";
 import { clamp, timeToX, type Selection, type View } from "../timeline";
 import type { Player } from "../usePlayer";
@@ -251,7 +252,7 @@ export function Spectrogram({ fileId, info, duration, view, selection, player, s
       })
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
-        if (err instanceof ApiError && err.code === "spectrogram_not_started" && onGoneRef.current) {
+        if (err instanceof ApiError && isGone(err) && onGoneRef.current) {
           onGoneRef.current();
           return;
         }

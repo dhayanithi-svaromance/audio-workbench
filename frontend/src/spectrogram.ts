@@ -15,7 +15,8 @@
 export const CODE_ZERO_DBFS = 241;
 export const DB_PER_CODE = 0.625;
 export const FLOOR_DBFS = (1 - CODE_ZERO_DBFS) * DB_PER_CODE; // -150
-export const CEILING_DBFS = (255 - CODE_ZERO_DBFS) * DB_PER_CODE; // +8.75
+/** Lowest level the top code (255) can stand for: it holds everything from here up. */
+export const CEILING_DBFS = (255 - 0.5 - CODE_ZERO_DBFS) * DB_PER_CODE; // +8.4375
 
 export type FrequencyScale = "log" | "linear";
 
@@ -45,7 +46,7 @@ export function codeToDb(code: number): number | null {
 /** Level text for a readout. Codes are 0.625 dB apart, so one decimal is all that is meaningful. */
 export function formatLevel(code: number): string {
   if (code <= 0) return "below −150 dBFS";
-  if (code >= 255) return "+8.75 dBFS or more";
+  if (code >= 255) return "+8.4 dBFS or more"; // see CEILING_DBFS
   const db = (code - CODE_ZERO_DBFS) * DB_PER_CODE;
   const sign = db > 0 ? "+" : db < 0 ? "−" : "";
   return `${sign}${Math.abs(db).toFixed(1)} dBFS`;
@@ -315,4 +316,9 @@ export function defaultNFft(sampleRate: number): number {
   const exact = Math.max(1, sampleRate * (2048 / 48000));
   const n = Math.pow(2, Math.round(Math.log2(exact)));
   return Math.min(16384, Math.max(256, n));
+}
+
+/** The service does not hold this spectrogram (any more), so it has to be requested again. */
+export function isGone(err: { code: string | null }): boolean {
+  return err.code === "spectrogram_not_started" || err.code === "spectrogram_pending";
 }
