@@ -1,77 +1,140 @@
+import subprocess
+import threading
+import time
+
 import numpy as np
 import pytest
 
 from audio_workbench.decode import (
+    BASE_BUCKET_FRAMES,
     Cancelled,
+    DecodeError,
     DecodeStats,
     PeakAccumulator,
     compute_waveform,
+    decode_audio,
     iter_decoded_chunks,
-    samples_per_bucket_for,
+    plan_buckets,
+    reduce_peaks,
 )
 from audio_workbench.hashing import sha256_file
 from audio_workbench.probe import probe_file
+from conftest import ffmpeg
+from wavutil import as_float, write_wav
 
 
+def decode_all(path, **kwargs):
+    stats = DecodeStats()
+    chunks = list(iter_decoded_chunks(path, stats=stats, **kwargs))
+    data = np.concatenate(chunks) if chunks else np.empty((0, stats.channels or 1), dtype=np.float32)
+    return data, stats
+
+
+def codes(wf):
+    return {w.code for w in wf.analysis.warnings} | {e.code for e in wf.analysis.errors}
+
+
+# ------------------------------------------------------------------ peak maths
 def test_peak_accumulator_matches_reference_across_chunk_boundaries():
     rng = np.random.default_rng(0)
-    data = rng.uniform(-1, 1, size=(10_007, 2)).astype(np.float32)
-    spb = 97
-    acc = PeakAccumulator(2, spb)
-    pos = 0
-    for size in [1, 50, 333, 4096, 13, 5000, 514]:  # irregular chunks
-        acc.add(data[pos : pos + size])
-        pos += size
-    assert pos == len(data)
-    mins, maxs = acc.finish()
-    n = int(np.ceil(len(data) / spb))
-    assert mins.shape == (n, 2)
-    for i in range(n):
-        block = data[i * spb : (i + 1) * spb]
-        np.testing.assert_array_equal(mins[i], block.min(axis=0))
-        np.testing.assert_array_equal(maxs[i], block.max(axis=0))
+    for channels in (1, 2, 6):
+        for spb in (1, 3, 97, 256, 5000, 70_000):
+            data = rng.uniform(-1, 1, size=(100_003, channels)).astype(np.float32)
+            acc = PeakAccumulator(channels, spb)
+            mins, maxs, pos = [], [], 0
+            while pos < len(data):
+                size = int(rng.integers(1, 30_000))
+                lo, hi = acc.add(data[pos:pos + size])
+                mins.append(lo)
+                maxs.append(hi)
+                pos += size
+            lo, hi = acc.finish()
+            mins, maxs = np.concatenate([*mins, lo]), np.concatenate([*maxs, hi])
+            n = -(-len(data) // spb)
+            assert mins.shape == (n, channels)
+            for i in (0, 1, n // 2, n - 2, n - 1):
+                if 0 <= i < n:
+                    block = data[i * spb:(i + 1) * spb]
+                    np.testing.assert_array_equal(mins[i], block.min(axis=0))
+                    np.testing.assert_array_equal(maxs[i], block.max(axis=0))
+            assert acc.finish()[0].shape == (0, channels)  # nothing left over
 
 
-def test_samples_per_bucket():
-    assert samples_per_bucket_for(2.0, 44100, 4000) == 23  # ceil(88200 / 4000)
-    assert samples_per_bucket_for(None, 44100, 4000) == 1024
+def test_peak_accumulator_cost_does_not_grow_with_bucket_size():
+    """A bucket much larger than a chunk used to re-copy the whole open bucket on every call."""
+    chunk = np.zeros((65536, 2), dtype=np.float32)
+    acc = PeakAccumulator(2, 10**9)
+    start = time.perf_counter()
+    for _ in range(400):
+        acc.add(chunk)
+    assert time.perf_counter() - start < 2.0
+    lo, hi = acc.finish()
+    assert lo.shape == (1, 2)
+
+
+def test_reduce_peaks_and_plan_buckets():
+    rng = np.random.default_rng(1)
+    mins = rng.uniform(-1, 0, (1003, 3)).astype(np.float32)
+    maxs = rng.uniform(0, 1, (1003, 3)).astype(np.float32)
+    lo, hi = reduce_peaks(mins, maxs, 7)
+    assert lo.shape == (144, 3)
+    np.testing.assert_array_equal(lo[143], mins[1001:].min(axis=0))
+    np.testing.assert_array_equal(hi[5], maxs[35:42].max(axis=0))
+    assert reduce_peaks(mins, maxs, 1)[0] is mins
+
+    assert plan_buckets(0, 48000, 4000) == (0, 12, 4000)
+    assert plan_buckets(5, 5, 10) == (5, 1, 0)
+    for _ in range(3000):
+        n = int(rng.integers(1, 10**9))
+        start = int(rng.integers(0, n))
+        end = int(rng.integers(start + 1, n + 1))
+        limit = int(rng.integers(1, 20001))
+        first, spb, count = plan_buckets(start, end, limit)
+        assert count <= limit and first % spb == 0 and first <= start
+        assert first + count * spb >= end > first + (count - 1) * spb
+        assert spb < BASE_BUCKET_FRAMES or spb % BASE_BUCKET_FRAMES == 0
     with pytest.raises(ValueError):
-        samples_per_bucket_for(1.0, 44100, 0)
+        plan_buckets(0, 10, 0)
 
 
+# ---------------------------------------------------------------- basic decode
 def test_wav_decodes_exact_frame_count_and_peaks(media):
     env = probe_file(media["mono_s16"])
     wf = compute_waveform(media["mono_s16"], env, target_buckets=100)
     r = wf.analysis.results
-    assert r.decoded_frames == 2 * 44100
+    assert r.decoded_frames == 2 * 44100 and r.sample_rate_hz == 44100 and r.channels == 1
     assert r.decoded_duration_seconds == pytest.approx(2.0)
-    assert r.bucket_count == int(np.ceil(88200 / r.samples_per_bucket))
-    assert max(r.peaks[0].max) == pytest.approx(0.5, abs=1e-3)  # amplitude 0.5 sine
+    assert r.first_frame == 0 and r.samples_per_bucket % BASE_BUCKET_FRAMES == 0
+    assert r.bucket_count == -(-88200 // r.samples_per_bucket) <= 100
+    assert max(r.peaks[0].max) == pytest.approx(0.5, abs=1e-3)
     assert min(r.peaks[0].min) == pytest.approx(-0.5, abs=1e-3)
+    assert r.sample_peak[0] == pytest.approx(0.5, abs=1e-4) and r.non_finite_samples == [0]
+    assert r.reference_duration_source == "stream"
     assert not wf.analysis.warnings and not wf.analysis.errors
     assert wf.analysis.time_reference == "original_source_seconds"
-    assert wf.analysis.preprocessing  # decode settings are disclosed
+    assert wf.analysis.preprocessing
+    wf.model_dump_json()  # serialises
 
 
 def test_stereo_has_per_channel_peaks(media):
     env = probe_file(media["stereo_s24"])
     r = compute_waveform(media["stereo_s24"], env, target_buckets=50).analysis.results
-    assert r.channels == 2 and len(r.peaks) == 2
-    assert r.decoded_frames == 2 * 48000
+    assert r.channels == 2 and len(r.peaks) == 2 and r.decoded_frames == 2 * 48000
 
 
 def test_mp3_encoder_padding_is_not_flagged(media):
     env = probe_file(media["mp3"])
     wf = compute_waveform(media["mp3"], env, target_buckets=50)
-    assert wf.analysis.results.decoded_frames == 2 * 44100  # FFmpeg trims encoder delay/padding
-    assert "duration_mismatch" not in {w.code for w in wf.analysis.warnings}
+    assert wf.analysis.results.decoded_frames == 2 * 44100
+    assert "duration_mismatch" not in codes(wf)
 
 
 def test_truncated_file_is_reported(media):
     env = probe_file(media["truncated_flac"])
     wf = compute_waveform(media["truncated_flac"], env, target_buckets=50)
-    codes = {w.code for w in wf.analysis.warnings} | {e.code for e in wf.analysis.errors}
-    assert "duration_mismatch" in codes
+    assert "duration_mismatch" in codes(wf)
+    mismatch = next(w for w in wf.analysis.warnings if w.code == "duration_mismatch")
+    assert "missing" in mismatch.message
     assert wf.analysis.results.decoded_duration_seconds < 9.0
 
 
@@ -79,7 +142,7 @@ def test_silence(media):
     env = probe_file(media["silence"])
     r = compute_waveform(media["silence"], env, target_buckets=10).analysis.results
     assert r.decoded_frames == 44100
-    assert max(r.peaks[0].max) == 0.0 and min(r.peaks[0].min) == 0.0
+    assert max(r.peaks[0].max) == 0.0 and min(r.peaks[0].min) == 0.0 and r.sample_peak == [0.0]
 
 
 def test_decode_does_not_modify_source(media):
@@ -88,6 +151,169 @@ def test_decode_does_not_modify_source(media):
     assert sha256_file(media["flac"]) == before
 
 
+def test_no_audio_stream_is_a_clear_error(tmp_path):
+    image = tmp_path / "picture.png"
+    ffmpeg("-f", "lavfi", "-i", "color=c=red:s=16x16:d=1", "-frames:v", "1", str(image))
+    with pytest.raises(DecodeError) as err:
+        compute_waveform(image, probe_file(image))
+    assert err.value.code == "no_audio_stream"
+
+
+# ------------------------------------------------- channel layouts (bit-exact)
+LAYOUTS = {
+    "mono": (1, 0x4), "stereo": (2, 0x3), "back_pair": (2, 0x30), "side_pair": (2, 0x600),
+    "3.0": (3, 0x7), "2.1": (3, 0xB), "quad": (4, 0x33), "quad_side": (4, 0x603), "4.0": (4, 0x107),
+    "5.0": (5, 0x37), "5.1": (6, 0x3F), "5.1_side": (6, 0x60F), "hexagonal": (6, 0x137),
+    "6.1": (7, 0x70F), "7.0": (7, 0x637), "7.1": (8, 0x63F), "7.1_wide": (8, 0x6CF), "octagonal": (8, 0x737),
+}
+
+
+@pytest.mark.parametrize("name", sorted(LAYOUTS))
+def test_declared_channel_layouts_decode_bit_exactly(tmp_path, name):
+    """Forcing a channel count used to make FFmpeg remix every layout that is not its default."""
+    channels, mask = LAYOUTS[name]
+    rng = np.random.default_rng(channels * 1000 + mask)
+    data = rng.integers(-32768, 32768, size=(4801, channels)).astype(np.int16)
+    path = write_wav(tmp_path / f"{name}.wav", data, 48000, channel_mask=mask)
+    decoded, stats = decode_all(path)
+    assert stats.channels == channels and stats.sample_rate_hz == 48000 and stats.returncode == 0
+    assert not stats.conversions and stats.trailing_bytes == 0
+    np.testing.assert_array_equal(decoded, as_float(data))
+
+
+@pytest.mark.parametrize("channels", [3, 4, 5, 6, 7, 8, 12, 32])
+def test_undeclared_layouts_decode_bit_exactly(tmp_path, channels):
+    rng = np.random.default_rng(channels)
+    data = rng.integers(-32768, 32768, size=(2000, channels)).astype(np.int16)
+    path = write_wav(tmp_path / "plain.wav", data, 44100)
+    decoded, stats = decode_all(path)
+    assert stats.channels == channels
+    np.testing.assert_array_equal(decoded, as_float(data))
+
+
+@pytest.mark.parametrize("layout,codec,ext", [("quad", "flac", "flac"), ("3.0", "flac", "flac"), ("quad", "libvorbis", "ogg")])
+def test_multichannel_codecs_keep_every_channel(tmp_path, layout, codec, ext):
+    """Each channel carries its own tone; none may come back silent or mixed."""
+    n = {"quad": 4, "3.0": 3}[layout]
+    inputs: list[str] = []
+    for i in range(n):
+        inputs += ["-f", "lavfi", "-i", f"sine=frequency={200 * 2**i}:sample_rate=48000:duration=1"]
+    path = tmp_path / f"multi.{ext}"
+    ffmpeg(*inputs, "-filter_complex", "".join(f"[{i}:a]" for i in range(n)) + f"join=inputs={n}:channel_layout={layout}[a]",
+           "-map", "[a]", "-c:a", codec, str(path))
+    env = probe_file(path)
+    wf = compute_waveform(path, env, target_buckets=16)
+    r = wf.analysis.results
+    assert r.channels == n
+    peaks = r.sample_peak
+    assert min(peaks) > 0.05, peaks
+    assert max(peaks) / min(peaks) < 1.3, peaks  # the same tone level in every channel
+    assert "stream_parameters_changed" not in codes(wf)
+
+
+def test_more_than_64_channels_is_refused_with_a_reason(tmp_path):
+    data = np.zeros((100, 70), dtype=np.int16)
+    path = write_wav(tmp_path / "many.wav", data, 48000)
+    with pytest.raises(DecodeError) as err:
+        compute_waveform(path, probe_file(path))
+    assert err.value.code == "too_many_channels" and "70" in str(err.value)
+
+
+# ------------------------------------------------------------ odd sample data
+def test_non_finite_samples_are_counted_and_replaced(tmp_path):
+    x = (0.1 * np.sin(2 * np.pi * 440 * np.arange(48000) / 48000)).astype(np.float32)
+    stereo = np.stack([x, x], axis=1)
+    stereo[5000, 0] = np.nan
+    stereo[20000, 1] = np.inf
+    stereo[20001, 1] = -np.inf
+    path = write_wav(tmp_path / "nan.wav", stereo, 48000)
+    env = probe_file(path)
+    chunks: list[np.ndarray] = []
+    result = decode_audio(path, env, on_chunk=chunks.append)
+    assert result.non_finite_samples == [1, 2] and result.first_non_finite_frame == 5000
+    data = np.concatenate(chunks)
+    assert np.isfinite(data).all() and data[5000, 0] == 0.0 and data[20000, 1] == 0.0
+    assert result.sample_peak == pytest.approx([0.1, 0.1], abs=1e-6)
+
+    wf = compute_waveform(path, env, target_buckets=16)
+    warning = next(w for w in wf.analysis.warnings if w.code == "non_finite_samples")
+    assert "3 sample(s)" in warning.message and "frame 5000" in warning.message
+    import json
+    json.dumps(wf.model_dump(mode="json"), allow_nan=False)  # no NaN/Inf can reach the JSON
+    assert any("replaced by 0.0" in p for p in wf.analysis.preprocessing)
+
+
+def test_over_full_scale_is_reported_not_hidden(tmp_path):
+    x = (2.0 * np.sin(2 * np.pi * 100 * np.arange(48000) / 48000)).astype(np.float32)
+    path = write_wav(tmp_path / "hot.wav", x.reshape(-1, 1), 48000)
+    wf = compute_waveform(path, probe_file(path), target_buckets=16)
+    r = wf.analysis.results
+    assert r.sample_peak[0] == pytest.approx(2.0, abs=1e-3)
+    assert max(r.peaks[0].max) == pytest.approx(2.0, abs=1e-3)  # not clamped
+    note = next(w for w in wf.analysis.warnings if w.code == "over_full_scale")
+    assert "+6.02 dBFS" in note.message and note.severity == "info"
+
+
+def test_negative_zero_never_appears(tmp_path):
+    x = np.zeros((1000, 1), dtype=np.float32)
+    x[10, 0] = -4e-6
+    path = write_wav(tmp_path / "tiny.wav", x, 48000)
+    wf = compute_waveform(path, probe_file(path), target_buckets=16)
+    assert "-0.0" not in wf.model_dump_json()
+
+
+# -------------------------------------------------- format changes mid-stream
+def test_mid_stream_sample_rate_change_is_disclosed(tmp_path):
+    a, b = tmp_path / "a.mp3", tmp_path / "b.mp3"
+    ffmpeg("-f", "lavfi", "-i", "sine=440:r=44100:d=2", "-ac", "2", "-c:a", "libmp3lame", "-b:a", "128k", str(a))
+    ffmpeg("-f", "lavfi", "-i", "sine=880:r=48000:d=2", "-ac", "2", "-c:a", "libmp3lame", "-b:a", "128k", str(b))
+    joined = tmp_path / "joined.mp3"
+    joined.write_bytes(a.read_bytes() + b.read_bytes())
+    wf = compute_waveform(joined, probe_file(joined), target_buckets=16)
+    assert "stream_parameters_changed" in codes(wf)
+    assert any("48000 Hz" in p and "44100 Hz" in p for p in wf.analysis.preprocessing)
+    assert wf.analysis.results.sample_rate_hz == 44100
+
+
+# ------------------------------------------------------------ bounded results
+def test_bucket_count_is_bounded_without_a_container_duration(tmp_path, media):
+    """A FLAC written to a pipe has no duration; the requested limit must still hold."""
+    piped = tmp_path / "piped.flac"
+    with open(piped, "wb") as out:
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=440:r=44100:d=30", "-c:a", "flac", "-f", "flac", "-"],
+            stdout=out, check=True,
+        )
+    env = probe_file(piped)
+    for target in (16, 100, 4000):
+        r = compute_waveform(piped, env, target_buckets=target).analysis.results
+        assert r.decoded_frames == 30 * 44100
+        assert 0 < r.bucket_count <= target
+        assert r.bucket_count == -(-r.decoded_frames // r.samples_per_bucket)
+    with pytest.raises(ValueError):
+        compute_waveform(piped, env, target_buckets=0)
+
+
+def test_decoder_message_count_is_the_real_count(tmp_path, media):
+    """Damage many frames; the report must give the true number, not the size of the kept sample."""
+    src = tmp_path / "long.mp3"
+    ffmpeg("-f", "lavfi", "-i", "sine=440:r=44100:d=60", "-c:a", "libmp3lame", "-b:a", "64k", str(src))
+    data = bytearray(src.read_bytes())
+    for pos in range(2000, len(data) - 100, 1500):
+        data[pos:pos + 40] = b"\x00" * 40
+    damaged = tmp_path / "damaged.mp3"
+    damaged.write_bytes(bytes(data))
+    stats = DecodeStats()
+    for _ in iter_decoded_chunks(damaged, stats=stats):
+        pass
+    assert stats.message_count > 50 and len(stats.messages) == 50
+    assert all(" @ 0x" not in m and str(tmp_path) not in m for m in stats.messages)
+    wf = compute_waveform(damaged, probe_file(damaged), target_buckets=16)
+    message = next(w for w in wf.analysis.warnings if w.code == "decoder_messages").message
+    assert f"{stats.message_count} error message(s)" in message
+
+
+# ------------------------------------------------------ cancel, timeout, misc
 def test_decode_can_be_cancelled(media):
     stats = DecodeStats()
     calls = {"n": 0}
@@ -97,9 +323,45 @@ def test_decode_can_be_cancelled(media):
         return calls["n"] > 1
 
     with pytest.raises(Cancelled):
-        for _ in iter_decoded_chunks(
-            media["stereo_s24"], sample_rate_hz=48000, channels=2, stats=stats,
-            chunk_frames=1024, should_cancel=cancel_after_first,
-        ):
+        for _ in iter_decoded_chunks(media["stereo_s24"], stats=stats, chunk_frames=1024, should_cancel=cancel_after_first):
             pass
     assert stats.decoded_frames == 1024
+
+
+def test_killing_the_process_unblocks_the_reader(tmp_path):
+    """Cancel must work even when the decoder is busy: the job layer kills the process."""
+    src = tmp_path / "long.flac"
+    ffmpeg("-f", "lavfi", "-i", "sine=440:r=48000:d=600", "-c:a", "flac", str(src))
+    stats = DecodeStats()
+    procs: list[subprocess.Popen] = []
+    seen = 0
+    for chunk in iter_decoded_chunks(src, stats=stats, on_process=procs.append):
+        seen += 1
+        if seen == 2:
+            threading.Timer(0.0, procs[0].kill).start()
+    assert stats.returncode not in (0, None)
+    assert stats.decoded_frames < 600 * 48000
+
+
+def test_timeout_is_reported_as_a_timeout(tmp_path):
+    src = tmp_path / "long.flac"
+    ffmpeg("-f", "lavfi", "-i", "anoisesrc=r=96000:d=1200", "-ac", "2", "-c:a", "flac", str(src))
+    with pytest.raises(DecodeError) as err:
+        compute_waveform(src, probe_file(src), timeout_seconds=0.05)
+    assert err.value.code == "decode_timeout" and "time limit" in str(err.value)
+
+
+def test_decoder_pipes_are_closed(media, recwarn):
+    import gc
+    import warnings
+    warnings.simplefilter("always", ResourceWarning)
+    compute_waveform(media["mono_s16"], probe_file(media["mono_s16"]), target_buckets=16)
+    gc.collect()
+    assert not [w for w in recwarn if issubclass(w.category, ResourceWarning)]
+
+
+def test_messages_use_the_display_name_not_the_stored_path(tmp_path, media):
+    stats = DecodeStats()
+    for _ in iter_decoded_chunks(media["truncated_flac"], stats=stats, label="my take.flac"):
+        pass
+    assert all(str(media["truncated_flac"].parent) not in m for m in stats.messages)

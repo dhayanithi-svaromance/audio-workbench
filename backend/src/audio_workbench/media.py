@@ -61,6 +61,18 @@ def media_url(path: Path) -> str:
     return "file:" + str(Path(path).resolve())
 
 
+def input_args(path: Path, *, decoder_override: str | None = None) -> list[str]:
+    """FFmpeg/FFprobe arguments that open ``path`` as the input, and nothing else.
+
+    ``decoder_override`` forces an audio decoder (``-c:a``) for the few files whose
+    header FFmpeg misreads; it comes from the probe, never from user input.
+    """
+    args: list[str] = []
+    if decoder_override:
+        args += ["-c:a", decoder_override]
+    return [*args, "-i", media_url(path)]
+
+
 def scrub_paths(message: str, path: Path, label: str | None = None) -> str:
     """Replace the absolute path in tool messages with ``label`` (default: the base name).
 
