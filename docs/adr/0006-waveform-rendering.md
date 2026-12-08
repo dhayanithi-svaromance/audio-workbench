@@ -16,4 +16,4 @@ The specification requires one timeline and one selection shared by every time-b
 
 - One fewer dependency, and the picture matches the data.
 - Interaction features (zoom, pan, selection, keyboard control) are this project's code to maintain.
-- Sample-accurate zoom still needs the service to return finer peaks for the visible range; this is on the roadmap.
+- Sample-accurate zoom still needs the service to return finer peaks for the visible range; this is on the roadmap. (Amended 2026-12-09: done. The service answers waveform requests for any frame range from the decode cache of [ADR 0008](0008-decode-once-cache.md), down to one sample per bucket, and the spectrogram lane of [ADR 0009](0009-spectrogram.md) shares the same view, selection and playhead.)
