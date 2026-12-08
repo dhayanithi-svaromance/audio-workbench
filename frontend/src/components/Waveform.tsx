@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { getWaveform, type WaveformPeaks } from "../api";
+import { ApiError, getWaveform, type WaveformPeaks } from "../api";
 import { prepareCanvas, useColourSchemeKey, useContentWidth, useDevicePixelRatio } from "../canvas";
 import { decimalsForDuration, formatDuration, formatTime } from "../format";
 import {
@@ -17,6 +17,7 @@ import {
   type View,
 } from "../timeline";
 import type { Player } from "../usePlayer";
+import { isDecodeGone } from "../spectrogram";
 import { useTimelineGestures, type TimelineLive, type ViewUpdate } from "../useTimelineGestures";
 import { chooseWaveform, detailRequest, servesView, type DetailRequest } from "../waveformDetail";
 import { waveformKeyAction } from "../waveformKeys";
@@ -42,6 +43,8 @@ interface Props {
   onViewChange: (update: ViewUpdate) => void;
   /** Told the resolution of the data being drawn, in samples per bucket (1 = individual samples). */
   onResolutionChange?: (samplesPerBucket: number) => void;
+  /** The service no longer holds the decoded audio (a zoomed view could not be read). */
+  onDecodeGone?: () => void;
 }
 
 const AXIS_HEIGHT = 24;
@@ -99,8 +102,12 @@ function channelLabel(index: number, channels: number): string {
  * One request at a time; while it is in flight only the latest wish is kept. If a request
  * fails the overview stays on screen: coarser, but still the true minimum and maximum.
  */
-function useWaveformDetail(fileId: string, overview: WaveformPeaks, view: View, width: number): WaveformPeaks | null {
+function useWaveformDetail(
+  fileId: string, overview: WaveformPeaks, view: View, width: number, onDecodeGone?: () => void,
+): WaveformPeaks | null {
   const [detail, setDetail] = useState<WaveformPeaks | null>(null);
+  const onDecodeGoneRef = useRef(onDecodeGone);
+  onDecodeGoneRef.current = onDecodeGone;
   const detailRef = useRef(detail);
   detailRef.current = detail;
   const loader = useRef<{ busy: boolean; next: DetailRequest | null; controller: AbortController | null }>({
@@ -122,7 +129,10 @@ function useWaveformDetail(fileId: string, overview: WaveformPeaks, view: View, 
       .then((envelope) => {
         if (!controller.signal.aborted) setDetail(envelope.analysis.results);
       })
-      .catch(() => undefined)
+      .catch((err: unknown) => {
+        // Otherwise the overview stays on screen; a lost decode is reported so it can be redone.
+        if (!controller.signal.aborted && err instanceof ApiError && isDecodeGone(err)) onDecodeGoneRef.current?.();
+      })
       .finally(() => {
         if (state.controller !== controller) return; // superseded by a reset
         state.busy = false;
@@ -174,6 +184,7 @@ export function Waveform({
   onSelectionPreview,
   onViewChange,
   onResolutionChange,
+  onDecodeGone,
 }: Props) {
   const frameRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -191,7 +202,7 @@ export function Waveform({
   live.current = { view, duration, width, selection, theme, height, dpr, playing: player.playing };
 
   // The data drawn: the overview, or finer buckets for the visible range once they have arrived.
-  const detail = useWaveformDetail(fileId, peaks, view, width);
+  const detail = useWaveformDetail(fileId, peaks, view, width, onDecodeGone);
   const source = chooseWaveform(peaks, detail, view, Math.max(1, width));
   useEffect(() => {
     onResolutionChange?.(source.samples_per_bucket);

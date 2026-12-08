@@ -318,7 +318,7 @@ class Workspace:
         """
         fid = of.file_id
         if kind == "decode":
-            if of.pcm is not None:
+            if self._intact_pcm(of) is not None:
                 return True, self.jobs.latest("decode", fid, {})
             if not of.technical.analysis.results.audio_streams:
                 raise Problem(422, "no_audio_stream", "This file has no audio stream to decode.")
@@ -361,10 +361,29 @@ class Workspace:
             return Problem(409, f"{kind}_not_started", f"{what} is no longer available; request it again.", job)
         return Problem(409, f"{kind}_not_started", f"{what} has not been requested yet.", job)
 
+    def _intact_pcm(self, of: OpenFile) -> PcmStore | None:
+        """The decode cache, or None. A cache whose files are gone or damaged is forgotten, so that
+        asking for the decode again really decodes again instead of answering "ready" for ever."""
+        pcm = of.pcm
+        if pcm is None or pcm.intact():
+            return pcm
+        self._forget_pcm(of, pcm)
+        return None
+
+    def _forget_pcm(self, of: OpenFile, pcm: PcmStore) -> None:
+        with self._lock:
+            if of.pcm is pcm:
+                of.pcm = None
+
+    def _lost_decode(self, of: OpenFile, pcm: PcmStore) -> JobError:
+        self._forget_pcm(of, pcm)
+        return JobError("decode_not_started", "The decoded audio is no longer available; decode the file again.")
+
     def require_decoded(self, of: OpenFile) -> PcmStore:
-        if of.pcm is None:
+        pcm = self._intact_pcm(of)
+        if pcm is None:
             raise self._pending("decode", of, {}, "The decode of this file")
-        return of.pcm
+        return pcm
 
     def require_proxy(self, of: OpenFile) -> Path:
         if of.proxy_path is None:
@@ -470,6 +489,8 @@ class Workspace:
             pcm = of.pcm
             if pcm is None:
                 raise JobError("decode_required", "The file must be decoded before a playback proxy can be made.")
+            if not pcm.intact():
+                raise self._lost_decode(of, pcm)
             if pcm.channels > PROXY_MAX_CHANNELS:
                 raise JobError("proxy_unsupported", f"The FLAC playback proxy carries at most {PROXY_MAX_CHANNELS} channels.")
             dest = of.folder / "playback-proxy.flac"
@@ -529,6 +550,8 @@ class Workspace:
             if ctx.cancelled or code != 0 or not tmp.exists():
                 tmp.unlink(missing_ok=True)
                 ctx.check_cancelled()
+                if not pcm.intact():
+                    raise self._lost_decode(of, pcm)
                 reason = scrub_paths(scrub_paths(errors[-1], tmp, "proxy"), pcm.pcm_path, "decoded audio") if errors else f"exit code {code}"
                 raise JobError("proxy_failed", f"FFmpeg could not encode the playback proxy ({reason}).")
             os.replace(tmp, dest)
@@ -544,6 +567,8 @@ class Workspace:
             pcm = of.pcm
             if pcm is None:
                 raise JobError("decode_required", "The file must be decoded before a spectrogram can be computed.")
+            if not pcm.intact():
+                raise self._lost_decode(of, pcm)
             report = self._reporter(ctx)
             ctx.report(None, "Computing the spectrogram")
             try:
@@ -556,8 +581,12 @@ class Workspace:
                 )
             except SpectrogramCancelled:
                 raise JobCancelled() from None
-            except StoreError as exc:
-                raise JobError(exc.code, str(exc)) from None
+            except (StoreError, OSError) as exc:
+                if not pcm.intact():
+                    raise self._lost_decode(of, pcm) from None
+                if isinstance(exc, StoreError):
+                    raise JobError(exc.code, str(exc)) from None
+                raise
             evicted: list[SpectrogramStore] = []
             with self._lock:
                 of.spectrograms[key] = store
@@ -578,9 +607,7 @@ class Workspace:
         except (StoreError, OSError) as exc:
             # The cache's files are gone or damaged. Forget it, so that asking for the decode again
             # really decodes again instead of answering "ready" for ever.
-            with self._lock:
-                if of.pcm is pcm:
-                    of.pcm = None
+            self._forget_pcm(of, pcm)
             raise Problem(409, "decode_not_started", "The decoded audio is no longer available; request the decode again.") from exc
         return waveform_envelope(
             of.technical, result, mins, maxs,

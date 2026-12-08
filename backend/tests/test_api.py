@@ -794,3 +794,56 @@ def test_lost_decoded_audio_is_decoded_again_on_request(client, media):
     assert r.status_code == 202 and r.json()["ready"] is False   # not "ready" for ever with no files
     run(client)
     assert client.get(f"/api/files/{fid}/waveform", params={"buckets": 64}).status_code == 200
+
+
+def test_a_revalidated_asset_keeps_its_long_cache_life(tmp_path, monkeypatch):
+    monkeypatch.setenv("AWB_MIN_FREE_MB", "0")
+    ui = tmp_path / "ui"
+    (ui / "assets").mkdir(parents=True)
+    (ui / "index.html").write_text("<!doctype html><title>t</title>")
+    (ui / "assets" / "app-abc.js").write_text("console.log(1)")
+    with TestClient(create_app(static_dir=ui, workspace_parent=tmp_path / "ws", job_workers=0), base_url=BASE) as c:
+        first = c.get("/assets/app-abc.js")
+        r = c.get("/assets/app-abc.js", headers={"If-None-Match": first.headers["etag"]})
+        assert r.status_code == 304 and r.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+
+def test_methods_on_the_api_description_get_true_answers(client):
+    r = client.request("TRACE", "/api/openapi.json")
+    assert r.status_code == 405 and r.headers["allow"] == "GET, HEAD"
+    r = client.post("/api/openapi.json")
+    assert r.status_code == 405 and r.headers["allow"] == "GET, HEAD"
+
+
+def _lose_samples(client, fid):
+    (client.app.state.workspace.root / fid / "pcm.f32").unlink()
+
+
+def test_lost_samples_are_noticed_by_every_request_not_only_a_fine_waveform(client, media):
+    fid = decoded(client, media["mp3"])
+    _lose_samples(client, fid)
+    r = ensure(client, fid, "decode")
+    assert r.status_code == 202 and r.json()["ready"] is False      # no "ready" for a cache with no samples
+    run(client)
+    assert client.get(f"/api/files/{fid}/waveform", params={"buckets": 64}).status_code == 200
+
+
+@pytest.mark.parametrize("kind", ["spectrogram", "proxy"])
+def test_a_job_that_finds_the_samples_lost_asks_for_the_decode_again(client, media, kind):
+    fid = decoded(client, media["mp3"])
+    ws = client.app.state.workspace
+    of = ws._files[fid]
+    pcm = of.pcm
+    assert ensure(client, fid, kind).status_code == 202
+    _lose_samples(client, fid)                                        # lost after the job was accepted
+    run(client)
+    job = client.get("/api/jobs").json()["jobs"][-1]
+    assert job["kind"] == kind and job["state"] == "failed"
+    assert job["error"]["code"] == "decode_not_started"
+    assert of.pcm is None and pcm is not None                         # forgotten, so the decode is redone
+    r = ensure(client, fid, "decode")
+    assert r.status_code == 202 and r.json()["ready"] is False
+    run(client)
+    assert ensure(client, fid, kind).status_code == 202
+    run(client)
+    assert client.get("/api/jobs").json()["jobs"][-1]["state"] == "succeeded"

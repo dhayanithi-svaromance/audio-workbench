@@ -1040,3 +1040,16 @@ def test_wav_whose_header_declares_less_audio_than_it_holds_is_reported(tmp_path
     for name in [*healthy, "id3.wav"]:
         env = probe_file(tmp_path / name)
         assert "undeclared_data" not in [i.code for i in env.analysis.warnings + env.analysis.errors], name
+
+
+@pytest.mark.parametrize("suffix", [".mkv", ".webm"])
+def test_matroska_audio_that_starts_late_is_not_called_truncated(tmp_path, suffix):
+    path = tmp_path / f"late{suffix}"
+    video = ["-c:v", "mpeg4"] if suffix == ".mkv" else ["-c:v", "libvpx", "-b:v", "200k"]
+    ffmpeg("-f", "lavfi", "-i", "color=c=blue:s=64x64:r=5:d=6", "-itsoffset", "2", "-f", "lavfi", "-i", "sine=f=440:d=4",
+           "-map", "0:v", "-map", "1:a", *video, "-c:a", "libopus", str(path))
+    env = probe_file(path)
+    s = env.analysis.results.audio_streams[0]
+    assert (s.start_time_seconds or 0) > 1.5  # the case under test: the track ends at 6 s, after 4 s of audio
+    assert "declared_duration_mismatch" not in codes(env)
+    assert "the header declares" not in (s.bitrate_note or "")

@@ -82,6 +82,12 @@ export function FileView({ file, tab, active = true }: Props) {
     retry();
     return true;
   }, []);
+  const recoverDecode = useCallback(() => recover("decode", decode.retry), [recover, decode.retry]);
+  // A Try again pressed by the user always gets a real attempt, whatever was used up automatically.
+  const byUser = useCallback((action: () => void) => () => {
+    recoveries.current.reset();
+    action();
+  }, []);
 
   useEffect(() => {
     if (!decode.ready) {
@@ -100,7 +106,7 @@ export function FileView({ file, tab, active = true }: Props) {
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
         // The decoded audio was lost since it was made: decode again rather than show a dead end.
-        if (err instanceof ApiError && isDecodeGone(err) && recover("decode", decode.retry)) return;
+        if (err instanceof ApiError && isDecodeGone(err) && recoverDecode()) return;
         setWave({ status: "error", message: err instanceof Error ? err.message : "The waveform could not be loaded." });
       });
     return () => controller.abort();
@@ -153,11 +159,19 @@ export function FileView({ file, tab, active = true }: Props) {
         if (controller.signal.aborted) return;
         // Evicted or lost since it was made: compute it again rather than show a dead end.
         if (err instanceof ApiError && isGone(err) && recover(`spectrogram ${spectrogramKey}`, spectrogram.retry)) return;
+        if (err instanceof ApiError && isDecodeGone(err) && recoverDecode()) return;
         const message = err instanceof Error ? err.message : "The spectrogram could not be loaded.";
         setSpectrogramState({ status: "error", key: spectrogramKey, message });
       });
     return () => controller.abort();
   }, [file.file_id, spectrogram.ready, spectrogramKey, spectrogramAttempt]);
+
+  // A spectrogram or proxy job that failed because the decoded audio was lost: decode again.
+  const spectrogramLostDecode = spectrogram.step.status === "failed" && isDecodeGone(spectrogram.step);
+  const proxyLostDecode = proxy.step.status === "failed" && isDecodeGone(proxy.step);
+  useEffect(() => {
+    if (spectrogramLostDecode || proxyLostDecode) recoverDecode();
+  }, [spectrogramLostDecode, proxyLostDecode, recoverDecode]);
 
   const spectrogramEnvelope =
     spectrogramState.status === "ready" && spectrogramState.key === spectrogramKey && spectrogram.ready
@@ -228,7 +242,7 @@ export function FileView({ file, tab, active = true }: Props) {
             label="Decoding the audio"
             step={decode.step}
             onCancel={decode.cancel}
-            onRetry={decode.retry}
+            onRetry={byUser(decode.retry)}
             cancelledText="Decoding was cancelled, so there is no waveform, spectrogram or playback for this file."
           />
         )}
@@ -241,7 +255,7 @@ export function FileView({ file, tab, active = true }: Props) {
           <p className="issue issue-error" role="alert">
             <span className="issue-label">Error</span>
             <span>{wave.message}</span>
-            <button type="button" className="button-quiet" onClick={() => setWaveAttempt((n) => n + 1)}>
+            <button type="button" className="button-quiet" onClick={byUser(() => setWaveAttempt((n) => n + 1))}>
               Try again
             </button>
           </p>
@@ -264,6 +278,9 @@ export function FileView({ file, tab, active = true }: Props) {
               onSelectionPreview={setPreview}
               onViewChange={changeView}
               onResolutionChange={setResolution}
+              onDecodeGone={() => {
+                if (!recoverDecode()) setWave({ status: "error", message: "The decoded audio is no longer available." });
+              }}
             />
 
             <div className="lane-heading">
@@ -297,6 +314,8 @@ export function FileView({ file, tab, active = true }: Props) {
                 onViewChange={changeView}
                 onGone={() => recover(`spectrogram ${spectrogramKey}`, spectrogram.retry)}
                 onLoaded={() => recoveries.current.loaded(`spectrogram ${spectrogramKey}`)}
+                onDecodeGone={recoverDecode}
+                onRetry={() => recoveries.current.reset()}
               />
             ) : (
               <div className="spectrogram-pending">
@@ -304,14 +323,14 @@ export function FileView({ file, tab, active = true }: Props) {
                   label="Computing the spectrogram"
                   step={spectrogram.step}
                   onCancel={spectrogram.cancel}
-                  onRetry={spectrogram.retry}
+                  onRetry={byUser(spectrogramLostDecode ? decode.retry : spectrogram.retry)}
                   cancelledText="The spectrogram was cancelled."
                 />
                 {spectrogramState.status === "error" && spectrogramState.key === spectrogramKey && spectrogram.ready && (
                   <p className="issue issue-error" role="alert">
                     <span className="issue-label">Error</span>
                     <span>{spectrogramState.message}</span>
-                    <button type="button" className="button-quiet" onClick={() => setSpectrogramAttempt((n) => n + 1)}>
+                    <button type="button" className="button-quiet" onClick={byUser(() => setSpectrogramAttempt((n) => n + 1))}>
                       Try again
                     </button>
                   </p>
@@ -335,7 +354,7 @@ export function FileView({ file, tab, active = true }: Props) {
                 label="Preparing playback"
                 step={proxy.step}
                 onCancel={proxy.cancel}
-                onRetry={proxy.retry}
+                onRetry={byUser(proxyLostDecode ? decode.retry : proxy.retry)}
                 cancelledText="Playback preparation was cancelled. The analysis is unaffected."
               />
             )}

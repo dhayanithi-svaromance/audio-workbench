@@ -8,17 +8,18 @@ import {
   formatBand,
   formatFrequency,
   formatLevel,
+  type FrequencyScale,
   frequencyTicks,
   frequencyToY,
+  isDecodeGone,
+  isGone,
   magma,
   N_FFT_CHOICES,
   paintTile,
   tileMatches,
+  type TileMeta,
   tileRequest,
   yToFrequency,
-  type FrequencyScale,
-  type TileMeta,
-  isGone,
 } from "../spectrogram";
 import { clamp, timeToX, type Selection, type View } from "../timeline";
 import type { Player } from "../usePlayer";
@@ -111,6 +112,10 @@ interface Props {
   onGone?: () => boolean;
   /** A tile was drawn: the spectrogram is readable. */
   onLoaded?: () => void;
+  /** The service lost the decoded audio. Return true when it is being decoded again; false shows the error. */
+  onDecodeGone?: () => boolean;
+  /** The user pressed Try again: automatic re-requests may start again. */
+  onRetry?: () => void;
 }
 
 /**
@@ -123,7 +128,7 @@ interface Props {
  * is shown at lower resolution but never in the wrong place. Parts of the view that no
  * tile covers are hatched, not painted as silence.
  */
-export function Spectrogram({ fileId, info, duration, view, selection, player, scale, dbMin, dbMax, onSelect, onSelectionPreview, onViewChange, onGone, onLoaded }: Props) {
+export function Spectrogram({ fileId, info, duration, view, selection, player, scale, dbMin, dbMax, onSelect, onSelectionPreview, onViewChange, onGone, onLoaded, onDecodeGone, onRetry }: Props) {
   const frameRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
@@ -136,6 +141,8 @@ export function Spectrogram({ fileId, info, duration, view, selection, player, s
   onGoneRef.current = onGone;
   const onLoadedRef = useRef(onLoaded);
   onLoadedRef.current = onLoaded;
+  const onDecodeGoneRef = useRef(onDecodeGone);
+  onDecodeGoneRef.current = onDecodeGone;
 
   const { fmin, fmax } = displayedBand(scale, info.sample_rate_hz);
   const rows = clamp(Math.round(HEIGHT * dpr), 1, info.max_tile_rows);
@@ -258,6 +265,7 @@ export function Spectrogram({ fileId, info, duration, view, selection, player, s
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
         if (err instanceof ApiError && isGone(err) && onGoneRef.current?.()) return;
+        if (err instanceof ApiError && isDecodeGone(err) && onDecodeGoneRef.current?.()) return;
         setError(err instanceof Error ? err.message : "The spectrogram could not be loaded.");
       })
       .finally(() => {
@@ -375,7 +383,14 @@ export function Spectrogram({ fileId, info, duration, view, selection, player, s
         <p className="issue issue-warning" role="alert">
           <span className="issue-label">Warning</span>
           <span>{error}</span>
-          <button type="button" className="button-quiet" onClick={() => setReload((n) => n + 1)}>
+          <button
+            type="button"
+            className="button-quiet"
+            onClick={() => {
+              onRetry?.();
+              setReload((n) => n + 1);
+            }}
+          >
             Try again
           </button>
         </p>

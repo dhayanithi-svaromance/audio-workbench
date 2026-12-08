@@ -321,7 +321,7 @@ export function defaultNFft(sampleRate: number): number {
 /** The service does not hold this spectrogram (any more), so it has to be requested again. */
 /** The service no longer holds the decoded audio (lost or damaged files): request the decode again. */
 export function isDecodeGone(err: { code: string | null }): boolean {
-  return err.code === "decode_not_started" || err.code === "decode_pending";
+  return err.code === "decode_not_started" || err.code === "decode_pending" || err.code === "decode_required";
 }
 
 /**
@@ -343,9 +343,14 @@ export class RecoveryBudget {
     return true;
   }
 
-  /** The product loaded: it may be recovered again if it is lost later. */
+  /** The product loaded, or the user asked to try again: it may be recovered again. */
   loaded(product: string): void {
     this.used.delete(product);
+  }
+
+  /** The user asked to try again: every product gets its budget back. */
+  reset(): void {
+    this.used.clear();
   }
 }
 

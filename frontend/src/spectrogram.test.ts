@@ -262,3 +262,18 @@ describe("recovering a product the service lost", () => {
     expect(budget.take("decode")).toBe(true);
   });
 });
+
+describe("a user's Try again", () => {
+  it("gives every product its budget back", () => {
+    const budget = new RecoveryBudget();
+    expect(budget.take("decode")).toBe(true);
+    expect(budget.take("spectrogram 2048")).toBe(true);
+    budget.reset();
+    expect(budget.take("decode")).toBe(true);
+    expect(budget.take("spectrogram 2048")).toBe(true);
+  });
+
+  it("treats a job refused for want of the decode as a lost decode", () => {
+    expect(isDecodeGone({ code: "decode_required" })).toBe(true);
+  });
+});

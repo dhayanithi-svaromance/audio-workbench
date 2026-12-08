@@ -920,8 +920,17 @@ def _audio_stream(work: _Work, s: dict[str, Any], *, is_first_audio: bool) -> Au
             )
         )
 
+    # A Matroska/WebM track DURATION tag is the track's end time, which includes its start offset;
+    # the packets present are compared with the track's own length.
+    own_duration = duration
+    start = _float(s.get("start_time")) or 0.0
+    if (
+        duration is not None and duration_source == "stream_tag" and start > 0
+        and set((container.format_name or "").split(",")) & {"matroska", "webm"}
+    ):
+        own_duration = duration - start
     bitrate, bitrate_source, bitrate_note = _bitrate(
-        work, index, codec, declared_bitrate, duration, stream_duration_is_estimate,
+        work, index, codec, declared_bitrate, own_duration, stream_duration_is_estimate,
         measure=override is None and not (headers.data_extent and headers.data_extent.missing_bytes),
     )
 

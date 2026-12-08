@@ -168,6 +168,16 @@ class PcmStore:
         max_parts.append(tail_max)
         return first, spb, np.concatenate(min_parts), np.concatenate(max_parts), "samples"
 
+    def intact(self) -> bool:
+        """True when both cache files exist with the sizes this store was committed with."""
+        try:
+            return (
+                self.pcm_path.stat().st_size == self.frames * self.channels * 4
+                and self.peaks_path.stat().st_size == self.base_buckets * self.channels * 8
+            )
+        except OSError:
+            return False
+
     def delete(self) -> None:
         for path in (self.pcm_path, self.peaks_path):
             path.unlink(missing_ok=True)

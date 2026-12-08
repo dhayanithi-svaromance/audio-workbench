@@ -145,7 +145,8 @@ class LocalGuard:
                 out = [(k, v) for k, v in message.get("headers", []) if k.lower() not in {h for h, _ in SECURITY_HEADERS}]
                 out += list(SECURITY_HEADERS)
                 if static and not any(k.lower() == b"cache-control" for k, _ in out):
-                    found = 200 <= int(message.get("status", 200)) < 300
+                    status = int(message.get("status", 200))
+                    found = 200 <= status < 300 or status == 304  # a 304 refreshes the stored asset's headers
                     immutable = path.startswith("/assets/") and found
                     out.append((b"cache-control", b"public, max-age=31536000, immutable" if immutable else b"no-cache"))
                 message = {**message, "headers": out}
@@ -215,7 +216,8 @@ class ApiFallback:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         allowed: set[str] = set()
         for route in self.router.routes:
-            if isinstance(route, APIRoute):
+            # Every route with a method list counts (the OpenAPI document is a plain Route).
+            if isinstance(route, Route) and route.methods and route.endpoint is not self:
                 match, _ = route.matches(scope)
                 if match in (Match.PARTIAL, Match.FULL):
                     allowed |= route.methods
