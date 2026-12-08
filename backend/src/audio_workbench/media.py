@@ -232,7 +232,9 @@ def scrub_paths(message: str, path: Path, label: str | None = None) -> str:
         if spelling:
             tail = re.escape(spelling)
             message = re.sub(r"file:/[^\n]*?/" + tail, _PLACEHOLDER, message)
-            message = re.sub(r"(?<![\w.:-])/(?:[^/\n]+/)+" + tail, _PLACEHOLDER, message)
+            # A bare absolute path starts a line or follows a space, quote or bracket. Text such
+            # as "Album (2019)/CD 1/a.wav", a path relative to the scanned folder, is left alone.
+            message = re.sub(r"(?:^|(?<=[\s'\"=(\[]))/(?:[^/\n]+/)+" + tail, _PLACEHOLDER, message, flags=re.MULTILINE)
     folder = str(resolved.parent)
     if len(folder) > 1:  # never the bare root "/"
         for spelling in _spellings(folder):

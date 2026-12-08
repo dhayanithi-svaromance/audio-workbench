@@ -305,9 +305,10 @@ def _measure_packets(rows: Sequence[tuple[float | None, float | None, int]]) -> 
         else:
             span = max(start + (length or 0.0) for start, length, _ in rows) - first  # type: ignore[operator]
             span_bytes = total
-    # Timestamps do not accumulate rounding, so they are preferred. Some demuxers give
-    # every packet the same timestamp; the span is then far shorter than the durations say.
-    if span is not None and span > 0 and (summed is None or span >= 0.9 * summed):
+    # Timestamps do not accumulate rounding, so they are preferred. When they are far from
+    # what the durations add up to they are not a measure of the audio present: some demuxers
+    # give every packet the same timestamp, and timestamps can jump. The durations are used then.
+    if span is not None and span > 0 and (summed is None or abs(span - summed) <= 0.1 * summed):
         seconds, payload, from_timestamps = span, span_bytes, True
     elif summed is not None and summed > 0:
         seconds, payload, from_timestamps = summed, total, False

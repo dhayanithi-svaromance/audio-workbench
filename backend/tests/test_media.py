@@ -278,6 +278,8 @@ def test_scrub_paths_removes_every_spelling_of_the_path(tmp_path):
     # Ordinary text and a label that looks like a path are left alone.
     assert scrub_paths("input/output error, ratio 1/2", plain) == "input/output error, ratio 1/2"
     assert scrub_paths(f"file:{plain.resolve()}: bad", plain, "odd!/sub/a.wav") == "odd!/sub/a.wav: bad"
+    relative = "Album (2019)/CD 1/a.wav: Invalid data found"  # a name relative to a scanned folder
+    assert scrub_paths(relative, plain) == relative
 
 
 @pytest.mark.parametrize("name", ["esc\x1bbad.wav", "bell\x07.wav", "ctl\x01\x1f.wav"])

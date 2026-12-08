@@ -657,6 +657,9 @@ def test_packet_measurement_uses_only_times_it_can_trust():
     assert _measure_packets([(0.0, None, 100), (0.5, None, 100), (1.0, None, 60)]) == PacketMeasurement(3, 200, 1.0, True)
     # Every packet carries the same start time (RealAudio): the durations are added up instead.
     assert _measure_packets([(0.0, 0.02, 20)] * 100) == PacketMeasurement(100, 2000, pytest.approx(2.0), False)
+    # Timestamps that jump (a discontinuity) are not the time the audio covers either.
+    jump = [(0.0, 0.5, 100), (0.5, 0.5, 100), (9000.0, 0.5, 100)]
+    assert _measure_packets(jump) == PacketMeasurement(3, 300, pytest.approx(1.5), False)
     # A start time before zero (encoder priming) is part of the span.
     assert _measure_packets([(-0.02, 0.02, 10), (0.0, 0.02, 10)]).seconds == pytest.approx(0.04)
     # Nothing usable: no number at all, and never a bitrate of 0.
