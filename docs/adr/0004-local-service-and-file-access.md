@@ -14,6 +14,8 @@ A web page cannot read a local path. It only receives file contents after the us
 - The service binds to `127.0.0.1`, accepts only loopback `Host` headers, and sends no CORS headers.
 - Uploads are limited in size (default 2 GiB).
 
+Amended 2026-12-09: other web pages cannot act through the service either. A request with any method but `GET`, `HEAD` and `OPTIONS` whose `Origin` header is not `http://` followed by its own `Host` header is refused with `403 cross_origin`. Every response forbids framing (`Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options: DENY`) and embedding by another origin (`Cross-Origin-Resource-Policy: same-origin`). Request bodies other than the upload are limited to 64 KiB.
+
 ## Consequences
 
 - Opening a file in the UI temporarily uses disk space equal to the file size. (Amended 2026-12-09: plus the decode cache of [ADR 0008](0008-decode-once-cache.md), 4 bytes per sample per channel, and any spectrograms and playback proxy made from it. All of it is deleted with the copy.)

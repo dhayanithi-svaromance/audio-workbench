@@ -51,14 +51,14 @@ Changes from 1.0 add fields and codes; no field was renamed or removed. Three th
 7. **`preprocessing`** lists everything done to the audio before analysis (decoding, resampling, downmixing, filtering, padding). An empty list means nothing was done.
 8. **Engine and version are mandatory.** Model-based engines also set `model_version`.
 9. **Unknown is `null`.** A field that cannot be determined is `null`, with a note or warning where the reason matters. A sample rate or channel count that FFprobe could not determine is `null`, never 0.
-10. **An estimate is flagged.** A duration that FFprobe derived from the bitrate carries `duration_is_estimate: true` and is never compared with the decoded length as if it were a declared one.
+10. **An estimate is flagged.** A duration that FFprobe derived from the bitrate carries `duration_is_estimate: true`. Such a duration is never compared with the decoded length as if it were a declared one, and neither is the duration of an MPEG-TS, MPEG-PS or Ogg file: these formats have no length field, so FFprobe takes the duration from timestamps.
 
 ## Timebase
 
 `time_reference: "original_source_seconds"` means: seconds from the first sample of the first audio stream **as decoded by FFmpeg at the sample rate the decoder produced**.
 
 - Canonical positions are frame indices. `seconds = frame / sample_rate_hz`.
-- `seconds_to_frame` returns the frame that contains an instant, so `seconds_to_frame(frames_to_seconds(n)) == n` for every frame index. It is not a bare floor of `seconds × sample_rate_hz`, which loses a frame to floating-point rounding on long files.
+- `seconds_to_frame` returns the frame that contains an instant, so `seconds_to_frame(frames_to_seconds(n)) == n` for every frame index below 2^52. A position of 2^53 frames or more raises `ValueError`. It is not a bare floor of `seconds × sample_rate_hz`, which loses a frame to floating-point rounding on long files.
 - The decoder is given no rate or channel options. If it produces a rate or channel count other than the header's, the decoded values define the timeline and `decoded_format_differs` is raised.
 - For MP3 and AAC, FFmpeg removes encoder delay when the file signals it. The decoded timeline can therefore start slightly after the container's `start_time`, and its length can differ from the container duration by tens of milliseconds.
 - Engines must not shift timestamps through padding or chunking. See [ADR 0003](adr/0003-timebase.md).
@@ -87,7 +87,7 @@ Fields: `file_name`, `size_bytes`, `container`, `audio_streams`, `other_stream_t
 | `nominal_bitrate_bps` (1.1) | The bitrate the stream header declares, as FFprobe reports it. A declared figure (for Vorbis the encoder's target), not a measurement. |
 | `bitrate_note` (1.1) | How `bitrate_bps` was obtained, in words. |
 | `duration_seconds`, `start_time_seconds` | The stream's own values. |
-| `duration_source` (1.1) | `stream` (the stream's duration field), `stream_tag` (a Matroska/WebM `DURATION` tag) or `header` (Audio Workbench's reading of the container header, used with a decoder override). |
+| `duration_source` (1.1) | `stream` (the stream's duration field), `stream_tag` (a Matroska/WebM `DURATION` tag) or `header` (the frames present, counted by Audio Workbench from a WAVE or Wave64 header; used for uncompressed PCM when a decoder override applies or FFprobe would have estimated the duration). |
 | `duration_is_estimate` (1.1) | `true` when FFprobe estimated the duration from the bitrate. |
 | `tags` | Tags stored on the stream. Ogg keeps its tags here, not on the container. |
 
@@ -97,7 +97,7 @@ Fields: `file_name`, `size_bytes`, `container`, `audio_streams`, `other_stream_t
 |---|---|
 | `stream` | Declared by the stream header and consistent with the file: exact for PCM, otherwise within 2 % of the whole-file bitrate or within 5 % of the measured one. Also used, with a `bitrate_note`, when the declared value could not be checked. |
 | `container` | The whole-file bitrate, used only when the stream declares none and is the file's only stream. Includes container and tag overhead. |
-| `measured` (1.1) | Total size of this stream's packets divided by its duration (demux only, nothing is decoded). Used when the declared value does not match the file. |
+| `measured` (1.1) | Total size of this stream's packets divided by the time those packets cover (demux only, nothing is decoded). Used when the declared value does not match the file. |
 | `unavailable` | Nothing declared and nothing measurable. |
 
 Bitrate is not measured when the duration is an estimate, when a decoder override applies, or when audio data is missing. Constant versus variable bitrate is not reported by FFprobe and is not inferred.
@@ -114,12 +114,14 @@ Issue codes (1.1 additions marked):
 | `truncated_data` (1.1) | error | The header declares more audio data than the file holds. Exact missing bytes; frames and seconds for uncompressed PCM. |
 | `extension_mismatch` | warning | The extension is not one expected for the detected container. |
 | `low_probe_score` | warning | FFprobe's detection score is 25 or lower. |
+| `undeclared_data` (1.1) | warning | In a WAV file (not RF64), bytes inside the RIFF chunk follow the declared audio data without forming valid chunks. Players, and this tool, read only the declared data; the header's data size may be wrong. Valid chunks (such as `LIST` or `id3`), one pad byte, and bytes after the end of the RIFF chunk are not flagged. |
 | `headerless_format_assumed` (1.1) | warning | The container is a headerless raw format (for example `s16le`, `alaw`, `sln`). FFmpeg chose it from the extension and assumed the rate, channel count and sample format. |
 | `duration_unavailable` | warning | The container reports no duration. |
 | `duration_estimated` (1.1) | warning | FFprobe estimated the duration from the bitrate. |
+| `declared_duration_mismatch` (1.1) | warning | The audio packets present cover a different time from the stream's declared duration. Checked while the bitrate is measured. The file may be truncated, or its header or timestamps may be wrong; a deep decode check measures the decoded length. |
 | `ogg_no_end_of_stream` (1.1) | warning | The last Ogg page is incomplete or lacks the end-of-stream flag. |
 | `decoder_corrected` (1.1) | warning | See `decoder_override`. |
-| `stream_parameters_unavailable` (1.1) | warning | FFprobe could not determine the sample rate or channel count. |
+| `stream_parameters_unavailable` (1.1) | error for the first audio stream, warning for others | FFprobe could not determine the sample rate or channel count. |
 | `multiple_audio_streams` | info | More than one audio stream; the first is decoded. |
 | `non_audio_streams` | info | Video, subtitle or data streams are present. |
 | `extension_check_unavailable` | info | No extension rule for this container. |
@@ -141,9 +143,9 @@ Produced by one full decode of the first audio stream. It serves as the integrit
 | `peaks[]` | Per channel, `min` and `max` arrays: the true minimum and maximum sample of each bucket, rounded to five decimal places for transport. |
 | `decoded_frames`, `decoded_duration_seconds` | Measured by the decode. |
 | `container_duration_seconds` | The container's figure, for comparison. |
-| `reference_duration_seconds`, `reference_duration_source` (1.1) | The declared duration the decoded length was compared with: the stream's own (`stream`), or the container's (`container`) when the audio stream is the file's only stream. `null` when the file declares none. |
+| `reference_duration_seconds`, `reference_duration_source` (1.1) | The duration the decoded length was compared with: the stream's own (`stream`), or the container's (`container`) when the audio stream is the file's only stream. For Matroska and WebM, whose `DURATION` tag and container duration give the time at which the audio ends, a start time above 0 is subtracted. `null` when the file gives none. |
 | `sample_peak[]` (1.1) | Largest absolute sample value per channel over the whole stream; 1.0 is full scale. A sample peak, not an inter-sample (true) peak. |
-| `non_finite_samples[]` (1.1) | NaN and infinite samples per channel. They are replaced by 0.0 in everything derived from the decode. |
+| `non_finite_samples[]` (1.1) | Samples per channel that are NaN or infinite after decoding to 32-bit float. A 64-bit float source value beyond ±3.4e38 is finite in the file but counted here, and the issue message says so. They are replaced by 0.0 in everything derived from the decode. |
 
 `analysis.parameters` records `requested_buckets`, `samples_per_bucket`, `first_frame`, `stream_index` and `computed_from`: `base_peaks` (a reduction of the stored 256-frame peaks), `samples` (computed from the cached samples) or `none` (empty range).
 
@@ -158,11 +160,11 @@ Issue codes (all new in 1.1 except `decoder_messages`, `duration_mismatch`, `dec
 | `duration_mismatch` | warning | The decoded length differs from the declared duration by more than the tolerance. |
 | `decoded_format_differs` | warning | The decoder produced another rate or channel count than the header declares. |
 | `stream_parameters_changed` | warning | The stream changes rate or layout part-way; FFmpeg converted the later part. |
-| `non_finite_samples` | warning | NaN or infinite samples were found (count and position of the first). |
+| `non_finite_samples` | warning | NaN or infinite samples were found after decoding to 32-bit float (count and position of the first). |
 | `partial_pcm_packets` | warning | Several blocks of PCM data were shorter than one sample frame; the data is probably damaged or misaligned. |
-| `partial_final_frame` | info | The data ends with bytes that do not form a whole frame, as Wave64 padding does. |
+| `partial_final_frame` | info | The data ends with bytes that do not form a whole sample frame; that incomplete frame is dropped. For Wave64 the message adds that the format pads its data chunk to 8 bytes. |
 | `over_full_scale` | info | The sample peak exceeds 1.0. |
-| `duration_estimate_differs` | info | As `duration_mismatch`, but the declared figure was an FFprobe estimate, so the decoded length is the reliable one. |
+| `duration_estimate_differs` | info | As `duration_mismatch`, but the file does not declare the figure (FFprobe estimated it from the bitrate, or the file is MPEG-TS, MPEG-PS or Ogg), so the decoded length is the reliable one. |
 
 Duration tolerance: 5 ms or two samples, whichever is longer, for lossless codecs; 0.1 s or 4096 samples, whichever is longer, for all others.
 
@@ -193,7 +195,7 @@ Other fields: `sample_rate_hz`, `channels`, `decoded_frames`, `window_seconds`, 
 
 ## Local service
 
-The service (`audio-workbench serve`) listens on `127.0.0.1`. All routes are under `/api`. A machine-readable description is at `/api/openapi.json`.
+The service (`audio-workbench serve`) listens on `127.0.0.1`. All routes are under `/api`. A machine-readable description is at `/api/openapi.json`; it declares the [error body](#errors) for every error status.
 
 In these routes `{id}` is the `file_id` returned by `POST /api/files`: a random identifier for one opened copy, valid until the file is closed or the service stops.
 
@@ -209,8 +211,12 @@ In these routes `{id}` is the `file_id` returned by `POST /api/files`: a random 
 | `GET /api/files/{id}/waveform` | A `waveform_peaks` envelope. Needs the decode. |
 | `GET /api/files/{id}/spectrogram?n_fft=&channel=` | A `spectrogram` envelope for that window size and channel (defaults as for the job). Needs that spectrogram. |
 | `GET /api/files/{id}/spectrogram/tile` | Level codes; see [Spectrogram tiles](#spectrogram-tiles). |
-| `GET /api/files/{id}/original` | The stored copy's bytes. Byte ranges are supported. |
-| `GET /api/files/{id}/proxy` | The playback proxy (FLAC). Byte ranges are supported. |
+| `GET /api/files/{id}/original` | The stored copy's bytes. Byte ranges are supported. `HEAD` is answered too. |
+| `GET /api/files/{id}/proxy` | The playback proxy (FLAC). Byte ranges are supported. `HEAD` is answered too. `404 proxy_not_needed` for a file played from its original bytes; `422 proxy_unsupported` (or `no_audio_stream`) for a file that cannot be played. |
+
+A method a route does not take is answered `405 method_not_allowed`, with an `Allow` header naming the methods it takes; a path under `/api` that no route serves is answered `404 not_found`.
+
+**Requests from web pages.** A request with any method other than `GET`, `HEAD` and `OPTIONS` that carries an `Origin` header other than `http://` followed by its own `Host` header is refused with `403 cross_origin`. Requests without `Origin`, such as those from `curl`, are not affected. Request bodies are limited to 64 KiB (`413 request_too_large`), except the upload to `POST /api/files`, which has its own limit. Every response carries `Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin` and `Referrer-Policy: no-referrer`. Responses outside `/api` (the web UI's files) carry `Cache-Control: no-cache`, except those under `/assets/`, whose names carry a hash of their content: `Cache-Control: public, max-age=31536000, immutable`.
 
 **File object**: `file_id`, `display_name`, `technical` (a `technical_probe` envelope), `playback`, `decoded` (`true` once the decode exists).
 
@@ -248,7 +254,7 @@ A job object:
 
 `GET /api/jobs` returns `{"revision": n, "jobs": […]}`. With `since=<revision>` it returns only jobs changed after that revision; with `file_id=` only that file's. `POST /api/jobs/{job_id}/cancel` returns the job: a queued job is cancelled at once, a running one stops at its next check, a finished one is unchanged.
 
-Jobs live in memory. The last 200 finished jobs are kept. Closing a file cancels its jobs and drops the ones that have already finished; a job that was still running at that moment stays in the list, as `cancelled`, until it is pushed out by newer jobs. Nothing survives a restart of the service.
+Jobs live in memory. The last 200 finished jobs are kept. Closing a file cancels its jobs and removes them from the list: queued and finished jobs at once, a running job when it stops. Until then a running job is listed as `running` with `cancel_requested: true`. A removed job no longer appears in `GET /api/jobs`, including with `since=`, and `GET /api/jobs/{job_id}` answers `404 job_not_found`. Nothing survives a restart of the service.
 
 ### Waveform requests
 
@@ -266,7 +272,7 @@ The service chooses `samples_per_bucket` and aligns `first_frame` to a multiple 
 | `max_columns` | Required, 1 to 4096. |
 | `rows` | Required, 1 to 2048. |
 | `scale` | `log` (default) or `linear`. |
-| `fmin_hz`, `fmax_hz` | Default: 20 Hz (or a thousandth of the Nyquist frequency if that is lower) on the log scale, 0 on the linear one, up to the Nyquist frequency. `fmin_hz` must be above 0 on the log scale. |
+| `fmin_hz`, `fmax_hz` | Default: 20 Hz (or a thousandth of the Nyquist frequency if that is lower) on the log scale, 0 on the linear one, up to the Nyquist frequency. `fmin_hz` must be at least 0.001 Hz on the log scale. |
 | `n_fft`, `channel` | Which computed spectrogram to read; defaults as for the job. |
 
 The body is `rows × columns` bytes of `application/octet-stream`, one level code per byte, row by row. **Row 0 is the highest frequency band.** The geometry is in the `X-AWB-Tile` response header, a JSON object:
@@ -282,7 +288,7 @@ Draw from the header, not from the request: columns are aligned to a fixed grid,
 
 A cell is the maximum of the codes of the frames and bins it covers. A band shows the bins whose centre frequency lies in it, or the single nearest bin when it is narrower than a bin. Nothing is averaged or interpolated.
 
-The service keeps the two most recently used spectrograms per file. An older one must be requested again with a job.
+The service keeps the two most recently used spectrograms per file. An older one must be requested again with a job. A tile request for a spectrogram whose stored files can no longer be read answers `409 spectrogram_not_started`, and the service forgets that spectrogram, so the next job request computes it again. The web UI requests a spectrogram again by itself when a tile or the spectrogram description answers `spectrogram_not_started` or `spectrogram_pending`.
 
 ### Errors
 
@@ -297,10 +303,11 @@ Every error from an `/api` route has the same JSON body:
 | Status | Codes |
 |---|---|
 | 400 | `empty_file`, `upload_aborted` |
-| 404 | `file_not_open`, `job_not_found`, `proxy_not_needed` (the file has no proxy), `not_found` |
-| 405 | `method_not_allowed` |
+| 403 | `cross_origin` (a state-changing request from another web page) |
+| 404 | `file_not_open`, `job_not_found`, `proxy_not_needed` (the file is played from its original bytes), `not_found` |
+| 405 | `method_not_allowed` (with an `Allow` header) |
 | 409 | `decode_not_started`, `decode_pending`, `proxy_not_started`, `proxy_pending`, `spectrogram_not_started`, `spectrogram_pending` |
-| 413 | `file_too_large` (over the upload limit) |
+| 413 | `file_too_large` (over the upload limit), `request_too_large` (any other request body over 64 KiB) |
 | 415 | `unsupported_media_type` (the upload is not `application/octet-stream`) |
 | 422 | `invalid_parameter`, `not_media`, `no_audio_stream`, `proxy_unsupported`, and the error code of a failed job |
 | 503 | `media_tool_unavailable` |
@@ -308,7 +315,7 @@ Every error from an `/api` route has the same JSON body:
 
 An HTTP error raised by the framework itself with any other status carries the code `http_error`.
 
-Requests for results never wait. `…_not_started` means nobody asked for the product, or it was cancelled or is no longer kept; `…_pending` means a job is queued or running. If the latest job failed, the request answers `422` with that job's error.
+Requests for results never wait. `…_not_started` means nobody asked for the product, or it was cancelled, is no longer kept, or can no longer be read; `…_pending` means a job is queued or running. If the latest job failed, the request answers `422` with that job's error.
 
 Codes a failed job can carry in `error.code`:
 
@@ -320,6 +327,7 @@ Codes a failed job can carry in `error.code`:
 | `too_many_channels` | The stream has more than 64 channels. |
 | `no_audio_stream`, `no_audio_decoded` | Nothing to decode, or nothing came out. |
 | `decode_timeout` | The decode did not finish within an hour. |
+| `decoder_killed` | FFmpeg was ended by a signal from outside the job (for example the out-of-memory killer) before it finished. Not a fault of the file; ask again to retry. A cancel that stops FFmpeg ends the job as `cancelled` instead. |
 | `decoder_output_invalid` | FFmpeg's output was not the expected sample stream. |
 | `decode_required` | A proxy or spectrogram job ran without a decode. |
 | `proxy_unsupported`, `proxy_failed` | More than 8 channels, or FFmpeg could not encode the proxy. |
@@ -369,12 +377,14 @@ Codes a failed job can carry in `error.code`:
 
 In 1.0 the same command printed `{"technical": {…}}`. Scripts that read that key must be changed.
 
+JSON that `probe --json`, and `scan` without report files, print to standard output has DEL, C1 control characters and bidirectional-override characters written as `\uNNNN` escapes, so a file name cannot reorder or control what a terminal shows. It decodes to the same text. Report files written with `--json` keep these characters as they are.
+
 Exit status:
 
 | Command | 0 | 1 | 2 | 130 |
 |---|---|---|---|---|
-| `probe` | Read, no error-level finding | Could not be read, or an error-level finding (no audio stream, truncated data, undecodable audio with `--deep`) | Usage error | Interrupted |
-| `scan` | Finished and every requested report written; per-file errors are in the report | Could not run, or a report could not be written | Usage error, including a folder that does not exist and a report path that exists or cannot be used | Interrupted; the files finished so far are still written |
+| `probe` | Read, no error-level finding | Could not be read, an error-level finding (no audio stream, truncated data, undecodable audio with `--deep`), or standard output could not be written | Usage error | Interrupted |
+| `scan` | Finished and every requested report written; per-file errors are in the report | Could not run, or a report could not be written, to a file or to standard output | Usage error, including a folder that does not exist and a report path that exists or cannot be used | Interrupted; the files finished so far are still written |
 
 `serve` exits with 2 for a usage error, including a port, upload limit or disk limit that makes no sense (`--max-upload-mb 0`, `AWB_MAX_UPLOAD_MB=abc`, `AWB_MAX_PCM_MB=0`), and with 130 after Ctrl-C. After `SIGTERM` it ends by that signal (a shell reports 143); after `SIGHUP` (the terminal was closed) it exits with 0. In all three cases it first cancels running jobs and deletes its workspace.
 
