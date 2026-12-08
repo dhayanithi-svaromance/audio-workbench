@@ -21,4 +21,4 @@ Python was chosen because the MIR and DSP ecosystem the roadmap depends on (NumP
 
 - One result schema and one timebase for every client.
 - Using the web UI requires running a local process. A browser-only mode is not offered; the specification says it must not weaken local batch processing.
-- Heavy work must stay off the UI thread and, later, move into a job queue.
+- Heavy work must stay off the UI thread and, later, move into a job queue. (Amended 2026-12-09: the service now runs decoding, the playback proxy and spectrograms as jobs; see [ADR 0007](0007-background-jobs.md).)

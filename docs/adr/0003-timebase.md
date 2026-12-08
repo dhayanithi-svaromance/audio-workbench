@@ -12,12 +12,12 @@ Results from different engines must line up on one timeline. Container timestamp
 - Seconds are always derived: `seconds = frame / sample_rate_hz`. Time zero is the first decoded sample.
 - Results state `time_reference: "original_source_seconds"` and mean this timeline.
 - Analysis never resamples implicitly. An engine that needs another rate must record it under `preprocessing` and map its output back to source frames.
-- Playback in the UI uses the original bytes only for PCM WAV and FLAC, which have no encoder delay. Every other format plays from a FLAC proxy decoded by FFmpeg, so the audible position and the analysis position are the same samples.
+- Playback in the UI uses the original bytes only for PCM WAV and FLAC, which have no encoder delay. Every other format plays from a FLAC proxy decoded by FFmpeg, so the audible position and the analysis position are the same samples. (Amended 2026-12-09: the original bytes are played only for WAV holding 8-, 16- or 24-bit integer PCM and for FLAC up to 24 bits; the proxy is 24-bit FLAC encoded from the decode cache of [ADR 0008](0008-decode-once-cache.md); files with more than 8 channels are not played.)
 - Padding of any kind (analysis context, chunk overlap, FFT zero-padding, model input padding) must be removed or accounted for before timestamps are reported.
 
 ## Consequences
 
-- Waveform bucket `i` covers frames `[i × N, (i + 1) × N)` exactly, with `N` reported in the result.
-- The decoded duration and the container duration are both shown; a difference beyond 0.1 s or 0.5 % raises a `duration_mismatch` warning. Smaller differences are normal for MP3 and AAC and are not flagged.
+- Waveform bucket `i` covers frames `[first_frame + i × N, first_frame + (i + 1) × N)` exactly, with `first_frame` and `N` reported in the result. (Amended 2026-12-09: `first_frame` was added when the waveform became zoomable.)
+- The decoded duration and the declared duration are both shown. The declared duration is the stream's own, or the container's when the audio stream is the file's only stream. A difference beyond the tolerance raises a `duration_mismatch` warning: 5 ms or two samples, whichever is longer, for lossless codecs; 0.1 s or 4096 samples, whichever is longer, for all others, because lossy codecs pad by whole coding frames, which last longer at low sample rates. When FFprobe estimated the declared duration from the bitrate, the difference is reported as `duration_estimate_differs` (info) instead. (Amended 2026-12-09; the first version used 0.1 s or 0.5 % for every codec.)
 - Whether FFmpeg removes encoder delay depends on the file signalling it. The limitation is stated in every decode result.
-- The proxy costs disk space and a one-time transcode per lossy file.
+- The proxy costs disk space and a one-time encode per file that is not played from its original bytes. (Amended 2026-12-09: it is encoded from the decode cache, not by a second decode.)

@@ -16,6 +16,6 @@ A web page cannot read a local path. It only receives file contents after the us
 
 ## Consequences
 
-- Opening a file in the UI temporarily uses disk space equal to the file size.
+- Opening a file in the UI temporarily uses disk space equal to the file size. (Amended 2026-12-09: plus the decode cache of [ADR 0008](0008-decode-once-cache.md), 4 bytes per sample per channel, and any spectrograms and playback proxy made from it. All of it is deleted with the copy.)
 - Folder scanning in the UI is not available yet. It needs either a desktop shell with a native folder picker (planned) or a per-file streamed workflow through the browser's directory picker.
 - "Upload" here means a copy between two programs on the same computer. The UI says so, because users reasonably read "upload" as "sent to the internet".

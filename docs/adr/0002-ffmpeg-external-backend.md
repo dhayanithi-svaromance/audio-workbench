@@ -13,6 +13,8 @@ Use the user's installed `ffprobe` and `ffmpeg` as separate processes.
 - Start them with argument arrays, never a shell string.
 - Pass inputs as absolute `file:` URLs so a file name cannot act as an option or protocol.
 - Read FFprobe output as JSON and decoded audio as raw 32-bit float PCM on a pipe, in bounded chunks.
+
+Amended 2026-12-09: every call on a user's file also allows only the local-file protocol and a reviewed list of single-file demuxers (`-protocol_whitelist file -format_whitelist …`, built by `media.safe_input_args`), so playlists, concat scripts and image sequences are refused before FFmpeg reads what they refer to. The decoder writes its 32-bit float samples inside a WAV stream on the pipe, so that the sample rate and channel count it actually produced are read from that header.
 - Apply timeouts and collect a bounded number of decoder messages.
 - Record the tool version in every result.
 
