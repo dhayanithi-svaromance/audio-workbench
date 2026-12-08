@@ -20,6 +20,7 @@ from audio_workbench.hashing import sha256_file
 from audio_workbench.schema import SCHEMA_VERSION
 
 from conftest import ffmpeg, sine
+from wavefiles import fmt_extensible, riff_wave
 
 
 def run(capsys, *argv: str) -> tuple[int, str, str]:
@@ -423,3 +424,96 @@ def test_ctrl_c_during_a_scan_keeps_the_finished_files(tmp_path, jobs):
     assert all(f["status"] == "ok" for f in data["files"])
     assert [r.relative_path for r in read_csv(out_csv)] == names
     assert sorted(os.listdir(tmp_path)) == ["many", "partial.csv", "partial.json"]
+
+
+# --------------------------------------------------------------------------- #
+# Review round: wrong decode results, paths in errors, links to scanned files
+# --------------------------------------------------------------------------- #
+
+
+def test_probe_deep_does_not_print_a_decode_made_with_the_wrong_decoder(tmp_path, capsys, monkeypatch):
+    path = tmp_path / "ext16in32.wav"  # 4,800 frames = 0.1 s; FFmpeg's own decoder choice yields 9,600
+    path.write_bytes(riff_wave(fmt_extensible(1, 48000, 32, 16), bytes(4800 * 4)))
+    monkeypatch.setattr("audio_workbench.scan.decode_applies_override", lambda: False)
+    code, out, err = run(capsys, "probe", "--no-hash", "--deep", str(path))
+    assert "9,600 frames" not in out and "0.200000 s" not in out
+    assert "Decoded:    not checked." in out and "has to be decoded as 'pcm_s32le'" in out
+    assert code == 1  # a deep check was asked for and could not be given
+    code, out, err = run(capsys, "probe", "--no-hash", "--deep", "--json", str(path))
+    data = json.loads(out)
+    assert data["decode_check"] is None and "was not run" in data["decode_check_skipped"]
+    assert code == 1
+    # Without --deep the file is simply reported, with the corrected decoder named.
+    code, out, err = run(capsys, "probe", "--no-hash", str(path))
+    assert code == 0 and "decoder override: pcm_s32le" in out
+
+
+def test_probe_deep_of_16_in_32_never_states_the_wrong_length(tmp_path, capsys):
+    """Against the real decode step, whichever state it is in."""
+    path = tmp_path / "ext16in32.wav"
+    path.write_bytes(riff_wave(fmt_extensible(1, 48000, 32, 16), bytes(4800 * 4)))
+    code, out, err = run(capsys, "probe", "--no-hash", "--deep", str(path))
+    assert "9,600 frames" not in out
+    assert "Decoded:    4,800 frames = 0.100000 s" in out or "Decoded:    not checked." in out
+
+
+@pytest.mark.parametrize("name", ["esc\x1bbad.wav", "plain.wav"])
+def test_probe_error_names_the_file_once_and_never_its_folder(tmp_path, media, capsys, name):
+    folder = tmp_path / "ctl\x01dir"
+    folder.mkdir()
+    shutil.copy(media["garbage"], folder / name)
+    code, out, err = run(capsys, "probe", "--no-hash", str(folder / name))
+    assert code == 1 and out == ""
+    assert err == f"error: {term_safe(name)}: Invalid data found when processing input\n"
+    assert str(tmp_path) not in err and "file:" not in err
+
+
+def test_scan_of_a_folder_with_a_control_character_exports_no_absolute_path(tmp_path, media, capsys):
+    root = tmp_path / "ctl\x01dir"
+    root.mkdir()
+    shutil.copy(media["garbage"], root / "x.wav")
+    out_json, out_csv = tmp_path / "r.json", tmp_path / "r.csv"
+    code, out, err = run(capsys, "scan", str(root), "--json", str(out_json), "--csv", str(out_csv))
+    assert code == 0
+    for text in (out_json.read_text(), out_csv.read_text(), err):
+        assert str(tmp_path) not in text and "ctl?dir" not in text and "file:" not in text
+    assert json.loads(out_json.read_text())["files"][0]["error"] == "x.wav: Invalid data found when processing input"
+
+
+@pytest.mark.parametrize("flag", ["--csv", "--json"])
+def test_scan_never_writes_over_a_file_that_a_link_in_the_folder_leads_to(tmp_path, media, capsys, flag):
+    root = tmp_path / "music"
+    root.mkdir()
+    master = tmp_path / "elsewhere" / "master.dat"  # outside the folder, no media extension
+    master.parent.mkdir()
+    shutil.copy(media["mono_s16"], master)
+    before = sha256_file(master)
+    (root / "link.wav").symlink_to(master)
+    code, out, err = run(capsys, "scan", str(root), "-q", flag, str(master), "--force")
+    assert code == 2 and "is one of the files this scan reads" in err
+    assert sha256_file(master) == before
+    # A hard link to a scanned file is the same file as well.
+    twin = tmp_path / "elsewhere" / "twin.dat"
+    try:
+        os.link(root / "link.wav", twin, follow_symlinks=True)
+    except (OSError, NotImplementedError):
+        return
+    assert run(capsys, "scan", str(root), "-q", flag, str(twin), "--force")[0] == 2
+    assert sha256_file(master) == before
+
+
+def test_report_is_not_written_over_a_file_the_scan_turned_out_to_read(tmp_path, media, capsys):
+    # The check before the scan can be overtaken (a link created while the scan runs); the
+    # files that were really opened are checked again before anything is written.
+    root = tmp_path / "music"
+    root.mkdir()
+    master = tmp_path / "master.dat"
+    shutil.copy(media["mono_s16"], master)
+    before = sha256_file(master)
+    (root / "link.wav").symlink_to(master)
+    report = cli.scan_folder(root, compute_hash=False)
+    failed = cli._write_reports(report, {"--json": master}, force=True)
+    captured = capsys.readouterr()
+    assert failed is True and sha256_file(master) == before
+    assert "one of the files this scan read" in captured.err
+    assert json.loads(captured.out)["files"][0]["relative_path"] == "link.wav"  # the result is not lost

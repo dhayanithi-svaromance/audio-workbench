@@ -29,8 +29,20 @@ from . import __version__
 from .decode import DecodeError, compute_waveform
 from .export import scan_to_csv, scan_to_json, write_text
 from .media import MediaToolError, display_text
-from .probe import ProbeError, probe_file
-from .scan import DEFAULT_EXTENSIONS, MAX_JOBS, ScanError, ScanRecord, ScanReport, _wanted, default_jobs, scan_folder
+from .probe import ProbeError, name_in_messages, probe_file
+from .scan import (
+    DEFAULT_EXTENSIONS,
+    MAX_JOBS,
+    ScanError,
+    ScanRecord,
+    ScanReport,
+    _wanted,
+    deep_check_blocker,
+    default_jobs,
+    file_identity,
+    iter_candidate_files,
+    scan_folder,
+)
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_INTERRUPTED = 0, 1, 2, 130
 
@@ -70,7 +82,8 @@ def _cmd_probe(args: argparse.Namespace) -> int:
         env = probe_file(path, compute_hash=not args.no_hash)
     except (ProbeError, OSError, MediaToolError) as exc:
         reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
-        _err(f"{path.name}: {reason}")
+        # FFprobe's own message already starts with the name; say it once.
+        _err(f"{path.name}: {reason.removeprefix(name_in_messages(path.name) + ': ')}")
         return EXIT_FAILED
 
     # The documented result envelope is the top-level object; the decode check is added to it.
@@ -78,8 +91,14 @@ def _cmd_probe(args: argparse.Namespace) -> int:
     failed = bool(env.analysis.errors)
     if args.deep:
         out["decode_check"] = None
-        if not env.analysis.results.audio_streams:
+        streams = env.analysis.results.audio_streams
+        blocker = deep_check_blocker(streams[0]) if streams else None
+        if not streams:
             out["decode_check_skipped"] = "There is no audio stream to decode."
+        elif blocker:
+            # A decode with the wrong decoder would print a wrong length as if it were measured.
+            out["decode_check_skipped"] = blocker
+            failed = True
         else:
             try:
                 wf = compute_waveform(path, env, target_buckets=16)
@@ -190,15 +209,20 @@ def _inside(path: Path, folder: Path) -> bool:
 
 
 def _would_be_scanned(target: Path, root: Path, *, recursive: bool, all_files: bool) -> bool:
-    """True when ``target`` is an existing entry that this scan reads as input."""
-    if not _inside(target, root) or target == root:
+    """True when ``target`` is an existing entry that this scan reads as input.
+
+    Checked by location and by identity: a file outside the folder is still an input when
+    a link inside the folder (symbolic or hard) leads to it.
+    """
+    if _inside(target, root) and target != root:
+        relative = target.relative_to(root)
+        direct = len(relative.parts) == 1 or recursive
+        if direct and not any(part.startswith(".") for part in relative.parts) and _wanted(target, all_files):
+            return True
+    identity = file_identity(target)
+    if identity is None:
         return False
-    relative = target.relative_to(root)
-    if len(relative.parts) > 1 and not recursive:
-        return False
-    if any(part.startswith(".") for part in relative.parts):
-        return False
-    return _wanted(target, all_files)
+    return any(file_identity(p) == identity for p in iter_candidate_files(root, recursive=recursive, all_files=all_files))
 
 
 def _check_output(label: str, value: str, root: Path, args: argparse.Namespace) -> tuple[Path | None, str | None]:
@@ -315,6 +339,12 @@ def _write_reports(report: ScanReport, outputs: dict[str, Path], *, force: bool)
     """Write the requested reports; returns True when one could not be written."""
     failed = False
     for label, target in outputs.items():
+        if report.was_read(target):
+            # Checked again after the scan, against the files that were really opened.
+            failed = True
+            _err(f"could not write '{target.name}': it is one of the files this scan read, and source files "
+                 "are never overwritten")
+            continue
         text = scan_to_csv(report) if label == "--csv" else scan_to_json(report)
         try:
             write_text(target, text, overwrite=force)

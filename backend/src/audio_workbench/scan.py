@@ -9,23 +9,26 @@ written.
 
 from __future__ import annotations
 
+import inspect
 import os
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from . import __version__
+from . import decode as _decode
 from .decode import Cancelled, compute_waveform
 from .media import MediaToolError, display_text, find_tool, scrub_paths, tool_version
 from .probe import FORMAT_EXTENSIONS, ProbeError, probe_file, sanitize_text
-from .schema import SCHEMA_VERSION
+from .schema import SCHEMA_VERSION, AudioStreamInfo
 
 # Audio extensions FFprobe reads for which probe.FORMAT_EXTENSIONS has no rule.
 EXTRA_SCAN_EXTENSIONS = frozenset({".dff", ".wsd", ".ra", ".rm", ".aa", ".aax", ".qcp", ".sph", ".8svx", ".adx", ".sds"})
@@ -50,8 +53,12 @@ SCAN_LIMITATIONS = [
     "and symbolic links to folders are not followed.",
     "Without deep, a file is 'ok' when its header could be read and no header-level error was found; "
     "damage inside the audio data is only found by the deep check.",
-    "duration_seconds is the container duration reported by FFprobe; duration_is_estimate marks the files "
-    "where FFprobe estimated it, and total_duration_seconds includes those estimates.",
+    "duration_seconds is the container duration reported by FFprobe (for uncompressed PCM in WAVE/Wave64 "
+    "whose length FFprobe would guess, the length counted from the header); duration_is_estimate marks the "
+    "files where FFprobe derived it from the bitrate, and total_duration_seconds includes those estimates.",
+    "The deep check is not run for a stream that needs another decoder than the one FFmpeg selects "
+    "(warning 'decoder_corrected') unless the decode step applies it; such a file is reported with "
+    "'deep_check_failed' and never with a decoded length that would be wrong.",
     "Duplicate groups are exact byte-for-byte duplicates (same SHA-256); the same recording in another "
     "encoding or with other tags is not grouped.",
     "bitrate_bps is the value described by bitrate_source: declared by the stream, the whole-file bitrate "
@@ -132,12 +139,61 @@ class ScanReport(BaseModel):
     limitations: list[str] = Field(default_factory=list)
     cancelled: bool = Field(default=False, description="True when the scan was stopped early; the report is partial.")
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    # Identity (device, inode) of every file the scan opened. Not part of the report: it lets
+    # the caller refuse to write a report over one of them, however that file was reached.
+    _input_ids: set[tuple[int, int]] = PrivateAttr(default_factory=set)
+
+    def was_read(self, path: Path) -> bool:
+        """True when ``path`` is (or is a link to) a file this scan read."""
+        identity = file_identity(path)
+        return identity is not None and identity in self._input_ids
 
 
 @dataclass
 class WalkStats:
     skipped_by_extension: int = 0
     skipped_hidden: int = 0
+
+
+def file_identity(path: Path) -> tuple[int, int] | None:
+    """(device, inode) of the file ``path`` leads to, following links; ``None`` when there is none."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+@lru_cache(maxsize=1)
+def decode_applies_override() -> bool:
+    """Whether the decode step passes ``AudioStreamInfo.decoder_override`` to FFmpeg.
+
+    A decode module says so with ``APPLIES_DECODER_OVERRIDE = True`` (or ``False``); one that
+    does not say is taken to apply the override exactly when it reads the field at all.
+    """
+    declared = getattr(_decode, "APPLIES_DECODER_OVERRIDE", None)
+    if declared is not None:
+        return bool(declared)
+    try:
+        return "decoder_override" in inspect.getsource(_decode)
+    except (OSError, TypeError):
+        return False
+
+
+def deep_check_blocker(stream: AudioStreamInfo) -> str | None:
+    """Why the deep decode check must not be run for ``stream``, or ``None`` when it can be.
+
+    A stream with ``decoder_override`` is decoded wrongly by FFmpeg's own choice of decoder
+    (wrong length or wrong sample values). Publishing that result would state a wrong
+    number as fact, so the check is withheld until the decode step applies the override.
+    """
+    if stream.decoder_override and not decode_applies_override():
+        return (
+            f"The deep decode check was not run: this stream has to be decoded as '{stream.decoder_override}' "
+            "(see 'decoder_corrected'), and the decode check in this version does not apply that yet, so its "
+            "result would be wrong."
+        )
+    return None
 
 
 def default_jobs() -> int:
@@ -268,7 +324,11 @@ def scan_file(
         valid_bits_per_sample=s.valid_bits_per_sample if s else None,
         duration_is_estimate=rep.container.duration_is_estimate if rep.container.duration_seconds is not None else None,
     )
-    if deep and s:
+    blocker = deep_check_blocker(s) if deep and s else None
+    if blocker:
+        record.warnings.append("deep_check_failed")
+        problems.append(blocker)
+    elif deep and s:
         try:
             wf = compute_waveform(path, env, target_buckets=16, should_cancel=should_cancel)
             record.decoded_duration_seconds = wf.analysis.results.decoded_duration_seconds
@@ -377,6 +437,7 @@ def scan_folder(
     stop = should_cancel or (lambda: False)
     stats = WalkStats()
     records: list[ScanRecord] = []
+    input_ids: set[tuple[int, int]] = set()
     progress = {"handed_out": 0, "walk_finished": False}
 
     def items() -> Iterator[Path | UnreadableFolder]:
@@ -393,6 +454,9 @@ def scan_folder(
                 kind="folder",
                 error=f"cannot read folder: {item.reason}",
             )
+        identity = file_identity(item)
+        if identity is not None:
+            input_ids.add(identity)
         return _scan_isolated(item, root, compute_hash, deep, should_cancel)
 
     results = _in_order(items(), work, jobs, stop)
@@ -409,7 +473,7 @@ def scan_folder(
         results.close()
     cancelled = not progress["walk_finished"] or len(records) < progress["handed_out"]
 
-    return ScanReport(
+    report = ScanReport(
         engine="ffprobe" if not deep else "ffprobe; ffmpeg+numpy (deep check)",
         engine_version=tools["ffprobe"],
         tools=tools,
@@ -422,6 +486,8 @@ def scan_folder(
         files=records,
         cancelled=cancelled,
     )
+    report._input_ids = input_ids
+    return report
 
 
 def _distribution(values: list[object]) -> dict[str, int]:

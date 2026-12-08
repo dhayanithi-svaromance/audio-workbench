@@ -21,6 +21,7 @@ from audio_workbench.scan import (
 )
 
 from conftest import ffmpeg
+from wavefiles import fmt_extensible, riff_wave
 
 
 @pytest.fixture
@@ -546,5 +547,115 @@ def test_unknown_rate_and_channels_are_null_in_the_scan_record(tmp_path, media):
     record = report.files[0]
     assert record.sample_rate_hz is None and record.channels is None
     assert "stream_parameters_unavailable" in record.warnings
+    # A 3-byte stub is not an "ok" file: nothing about its audio could be read.
+    assert record.status == "error" and "could not determine the sample rate" in record.error
+    assert (report.summary.ok_count, report.summary.error_count) == (0, 1)
     assert '"sample_rate_hz": 0' not in scan_to_json(report)
     assert csv_to_records(scan_to_csv(report)) == report.files
+
+
+# --------------------------------------------------------------------------- #
+# Deep check of a stream that needs another decoder than FFmpeg selects
+# --------------------------------------------------------------------------- #
+
+
+def sixteen_in_32(path: Path, frames: int = 4800) -> Path:
+    """0.1 s of WAVE_FORMAT_EXTENSIBLE audio: 16 valid bits in 32-bit samples (FFmpeg reads it as 16-bit)."""
+    path.write_bytes(riff_wave(fmt_extensible(1, 48000, 32, 16), bytes(frames * 4)))
+    return path
+
+
+@pytest.fixture
+def override_state(monkeypatch):
+    """Set whether the decode step applies decoder_override, and restore the real answer afterwards."""
+
+    def set_to(value):
+        monkeypatch.setattr(scan_module, "decode_applies_override", lambda: value)
+
+    return set_to
+
+
+def test_deep_check_is_withheld_when_it_would_use_the_wrong_decoder(tmp_path, override_state):
+    sixteen_in_32(tmp_path / "ext.wav")
+    override_state(False)
+    record = scan_folder(tmp_path, deep=True).files[0]
+    assert record.duration_seconds == pytest.approx(0.1)
+    # FFmpeg's own decoder choice gives 9,600 frames = 0.2 s for this 0.1 s file. That must never be printed.
+    assert record.decoded_duration_seconds is None
+    assert record.status == "error" and "deep_check_failed" in record.warnings
+    assert "has to be decoded as 'pcm_s32le'" in record.error and "was not run" in record.error
+    # Without --deep nothing is wrong with the file.
+    assert scan_folder(tmp_path).files[0].status == "ok"
+
+
+def test_deep_scan_of_16_in_32_never_reports_a_wrong_decoded_length(tmp_path):
+    """Against the real decode step: either it applies the override (0.1 s) or the check is withheld."""
+    sixteen_in_32(tmp_path / "ext.wav")
+    record = scan_folder(tmp_path, deep=True).files[0]
+    if scan_module.decode_applies_override():
+        assert record.decoded_duration_seconds == pytest.approx(0.1)
+        assert record.status == "ok"
+    else:
+        assert record.decoded_duration_seconds is None and "deep_check_failed" in record.warnings
+
+
+def test_whether_the_decode_step_applies_the_override_is_read_from_the_decode_module(monkeypatch):
+    probe = scan_module.decode_applies_override
+    monkeypatch.setattr(scan_module._decode, "APPLIES_DECODER_OVERRIDE", True, raising=False)
+    probe.cache_clear()
+    assert probe() is True
+    monkeypatch.setattr(scan_module._decode, "APPLIES_DECODER_OVERRIDE", False, raising=False)
+    probe.cache_clear()
+    assert probe() is False
+    monkeypatch.delattr(scan_module._decode, "APPLIES_DECODER_OVERRIDE")
+    probe.cache_clear()
+    source = Path(scan_module._decode.__file__).read_text()
+    assert probe() is ("decoder_override" in source)  # a decode step that never reads the field cannot apply it
+    probe.cache_clear()
+
+
+def test_ordinary_files_are_deep_checked_whatever_the_override_state(tmp_path, media, override_state):
+    shutil.copy(media["mono_s16"], tmp_path / "a.wav")
+    override_state(False)
+    record = scan_folder(tmp_path, deep=True).files[0]
+    assert record.status == "ok" and record.decoded_duration_seconds == pytest.approx(2.0)
+
+
+# --------------------------------------------------------------------------- #
+# Paths with control characters; files reached through links
+# --------------------------------------------------------------------------- #
+
+
+def test_folder_name_with_a_control_character_does_not_leak_the_path(tmp_path, media):
+    root = tmp_path / "ctl\x01dir"
+    (root / "sub\x1bdir").mkdir(parents=True)
+    shutil.copy(media["garbage"], root / "x.wav")
+    shutil.copy(media["garbage"], root / "sub\x1bdir" / "bell\x07.wav")
+    report = scan_folder(root, recursive=True)
+    assert [r.status for r in report.files] == ["error", "error"]
+    assert all("Invalid data" in r.error for r in report.files)
+    exported = scan_to_json(report) + scan_to_csv(report)
+    # FFmpeg prints the control characters as "?", so the path has to be recognised in that spelling too.
+    for spelling in (str(tmp_path), str(tmp_path.parent), "ctl?dir", "file:"):
+        assert spelling not in exported
+    # What is left of the path is the name relative to the scanned folder, as the report shows it.
+    assert [r.error for r in report.files] == [
+        "x.wav: Invalid data found when processing input",
+        "subdir/bell.wav: Invalid data found when processing input",
+    ]
+
+
+def test_report_knows_which_files_the_scan_read(tmp_path, media):
+    root = tmp_path / "music"
+    root.mkdir()
+    outside = tmp_path / "master.dat"
+    shutil.copy(media["mono_s16"], outside)
+    (root / "link.wav").symlink_to(outside)
+    shutil.copy(media["mono_s16"], root / "a.wav")
+    unrelated = tmp_path / "report.json"
+    unrelated.write_text("{}")
+    report = scan_folder(root)
+    assert [r.relative_path for r in report.files] == ["a.wav", "link.wav"]
+    assert report.was_read(outside) and report.was_read(root / "a.wav") and report.was_read(root / "link.wav")
+    assert not report.was_read(unrelated) and not report.was_read(tmp_path / "not_there.json")
+    assert "_input_ids" not in scan_to_json(report)  # bookkeeping, not part of the report
