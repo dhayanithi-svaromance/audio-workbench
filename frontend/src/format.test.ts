@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   decimalsForDuration,
   decimalsForSpan,
+  formatDuration,
   formatInterval,
   formatBitrate,
   formatBytes,
@@ -125,6 +126,16 @@ describe("precision for short spans", () => {
     expect(decimalsForDuration(0)).toBe(3);
     expect(decimalsForDuration(null)).toBe(3);
     expect(decimalsForDuration(Number.NaN)).toBe(3);
+  });
+  it("formats a duration, and a position inside a file, with the decimals that file needs", () => {
+    expect(formatDuration(20)).toBe("0:20.000");
+    expect(formatDuration(1 / 44100)).toBe("0:00.0000227");
+    expect(formatDuration(0)).toBe("0:00.000");
+    expect(formatDuration(null)).toBe(MISSING);
+    // A position in a one-sample file is shown as finely as the file's length.
+    expect(formatDuration(0, 1 / 44100)).toBe("0:00.0000000");
+    expect(formatDuration(0.00001, 1 / 44100)).toBe("0:00.0000100");
+    expect(formatDuration(3.5, 20)).toBe("0:03.500");
   });
   it("prints the time one waveform column covers in a unit that does not round it to zero", () => {
     expect(formatInterval(512 / 44100)).toBe("11.61 ms");

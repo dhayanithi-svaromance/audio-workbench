@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef } from "react";
-import { decimalsForDuration, formatTime } from "../format";
+import { formatDuration } from "../format";
 import { fullView, panView, zoomAnchor, zoomView, type Selection, type View } from "../timeline";
 import type { Player } from "../usePlayer";
 import type { ViewUpdate } from "./Waveform";
@@ -12,18 +12,17 @@ import type { ViewUpdate } from "./Waveform";
  */
 function PlayheadClock({ player, duration }: { player: Player; duration: number }) {
   const timeRef = useRef<HTMLSpanElement>(null);
-  // A file shorter than 10 ms gets more decimals, so its length does not read as zero.
-  const decimals = decimalsForDuration(duration);
   useLayoutEffect(() => {
+    // A file shorter than 10 ms gets more decimals, so its length does not read as zero.
     const show = (time: number) => {
-      if (timeRef.current) timeRef.current.textContent = formatTime(time, decimals);
+      if (timeRef.current) timeRef.current.textContent = formatDuration(time, duration);
     };
     show(player.getTime());
     return player.subscribe(show);
-  }, [player, decimals]);
+  }, [player, duration]);
   return (
     <span className="clock" role="timer" aria-live="off" aria-label="Playhead position">
-      <span ref={timeRef} /> <span className="muted">/ {formatTime(duration, decimals)}</span>
+      <span ref={timeRef} /> <span className="muted">/ {formatDuration(duration)}</span>
     </span>
   );
 }

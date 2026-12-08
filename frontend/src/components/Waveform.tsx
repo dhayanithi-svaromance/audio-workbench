@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { WaveformPeaks } from "../api";
-import { decimalsForDuration, formatTime } from "../format";
+import { decimalsForDuration, formatDuration, formatTime } from "../format";
 import {
   bucketRange,
   clamp,
@@ -23,6 +23,8 @@ import {
   type View,
 } from "../timeline";
 import type { Player } from "../usePlayer";
+import { watchColourScheme } from "../colourScheme";
+import { waveformKeyAction } from "../waveformKeys";
 
 /** A new view, or a function from the latest view to the next one (never a stale copy). */
 export type ViewUpdate = View | ((view: View) => View);
@@ -95,10 +97,10 @@ function channelLabel(index: number, channels: number): string {
 function useColourSchemeKey(): number {
   const [key, setKey] = useState(0);
   useEffect(() => {
-    const query = window.matchMedia("(prefers-color-scheme: dark)");
-    const bump = () => setKey((k) => k + 1);
-    query.addEventListener("change", bump);
-    return () => query.removeEventListener("change", bump);
+    return watchColourScheme(
+      (query) => window.matchMedia(query),
+      () => setKey((k) => k + 1),
+    );
   }, []);
   return key;
 }
@@ -403,38 +405,19 @@ export function Waveform({ peaks, duration, view, selection, player, onSelect, o
   }, [onViewChange, xAt]);
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
-    // Leave browser and system shortcuts alone (Ctrl +/- page zoom, Alt + Left to go back, ...).
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
-    const span = view.end - view.start;
-    const step = (span / 50) * (e.shiftKey ? 5 : 1);
-    const page = span / 5;
-    const seekTo = (time: number) => {
-      const target = clamp(time, 0, duration);
-      seek(target);
-      onViewChange((v) => revealTime(v, target, duration));
-    };
-    const zoom = (factor: number) => onViewChange((v) => zoomView(v, factor, zoomAnchor(v, player.getTime()), duration));
-    const now = player.getTime();
-    const handlers: Record<string, () => void> = {
-      ArrowLeft: () => seekTo(now - step),
-      ArrowDown: () => seekTo(now - step),
-      ArrowRight: () => seekTo(now + step),
-      ArrowUp: () => seekTo(now + step),
-      PageDown: () => seekTo(now - page),
-      PageUp: () => seekTo(now + page),
-      Home: () => seekTo(0),
-      End: () => seekTo(duration),
-      " ": player.toggle,
-      Enter: player.toggle,
-      "+": () => zoom(1.5),
-      "=": () => zoom(1.5),
-      "-": () => zoom(1 / 1.5),
-      Escape: () => onSelect(null),
-    };
-    const handler = handlers[e.key];
-    if (handler) {
-      e.preventDefault();
-      handler();
+    // Which keys do what, and which are left to the browser, is decided in waveformKeys.ts.
+    const action = waveformKeyAction(e, view, duration, player.getTime());
+    if (!action) return;
+    e.preventDefault();
+    if (action.kind === "seek") {
+      seek(action.time);
+      onViewChange((v) => revealTime(v, action.time, duration));
+    } else if (action.kind === "toggle") {
+      player.toggle();
+    } else if (action.kind === "zoom") {
+      onViewChange((v) => zoomView(v, action.factor, zoomAnchor(v, player.getTime()), duration));
+    } else {
+      onSelect(null);
     }
   };
 
@@ -452,7 +435,7 @@ export function Waveform({ peaks, duration, view, selection, player, onSelect, o
         aria-valuemin={0}
         aria-valuemax={Number(duration.toFixed(timeDecimals))}
         aria-valuenow={Number(clamp(ariaTime, 0, duration).toFixed(timeDecimals))}
-        aria-valuetext={`${formatTime(clamp(ariaTime, 0, duration), timeDecimals)} of ${formatTime(duration, timeDecimals)}`}
+        aria-valuetext={`${formatDuration(clamp(ariaTime, 0, duration), duration)} of ${formatDuration(duration)}`}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}

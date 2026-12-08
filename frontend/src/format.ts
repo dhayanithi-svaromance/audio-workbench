@@ -73,6 +73,11 @@ export function decimalsForDuration(seconds: number | null | undefined): number 
   return decimalsForSpan(seconds);
 }
 
+/** A file's duration, or a position in a file of that duration, as h:mm:ss with the decimals that file needs. */
+export function formatDuration(seconds: number | null | undefined, fileSeconds: number | null | undefined = seconds): string {
+  return formatTime(seconds, decimalsForDuration(fileSeconds));
+}
+
 /**
  * A short length of time in the unit that reads best, to three significant
  * digits: "11.61 ms", "22.7 µs", "0.5 ns". Used for the time one waveform column
