@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import subprocess
 from collections.abc import Sequence
@@ -255,9 +256,7 @@ def _float(value: Any) -> float | None:
         result = float(value)
     except (TypeError, ValueError):
         return None
-    if result != result or result in (float("inf"), float("-inf")):  # NaN / inf
-        return None
-    return result
+    return result if math.isfinite(result) else None
 
 
 def sanitize_text(value: Any) -> str:

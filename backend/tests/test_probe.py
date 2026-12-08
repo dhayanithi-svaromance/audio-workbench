@@ -26,7 +26,7 @@ from audio_workbench.probe import (
 from audio_workbench.schema import SCHEMA_VERSION
 
 from conftest import FFMPEG, ffmpeg, sine
-from wavefiles import FLOAT_GUID, aiff, fmt_extensible, fmt_pcm, riff_wave, wave64
+from wavefiles import FLOAT_GUID, fmt_extensible, fmt_pcm, riff_wave, wave64
 
 
 def codes(env) -> set[str]:

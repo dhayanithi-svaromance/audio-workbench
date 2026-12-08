@@ -53,7 +53,7 @@ def library(tmp_path, media) -> Path:
 
 
 def test_term_safe_shows_control_characters_instead_of_sending_them():
-    hostile = "a\x1b[2J\x1b[31mred\x07\r\nnew\tx\x9b2J‮evil⁦" + chr(0xDCE9)
+    hostile = "a\x1b[2J\x1b[31mred\x07\r\nnew\tx\x9b2J\u202eevil\u2066" + chr(0xDCE9)
     shown = term_safe(hostile)
     assert shown == "a\\x1b[2J\\x1b[31mred\\x07\\r\\nnew\\tx\\x9b2J\\u202eevil\\u2066\\xe9"
     assert all(32 <= ord(ch) < 127 for ch in shown)
