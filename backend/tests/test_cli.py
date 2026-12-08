@@ -500,3 +500,10 @@ def test_serve_stops_cleanly_and_removes_its_workspace(tmp_path, media, sig):
         for stream in (proc.stdout, proc.stderr):
             if stream:
                 stream.close()
+
+
+def test_probe_prints_tags_that_ogg_keeps_on_the_stream(tmp_path, capsys):
+    path = tmp_path / "tagged.opus"
+    ffmpeg("-f", "lavfi", "-i", "sine=440:d=1", "-c:a", "libopus", "-metadata", "title=தமிழ் பாடல்", str(path))
+    code, out, err = run(capsys, "probe", str(path), "--no-hash")
+    assert code == 0 and "Tag (stream 0): title = தமிழ் பாடல்" in out

@@ -164,6 +164,11 @@ def _print_human(out: dict[str, Any]) -> None:
         print(f"Artwork:    {len(rep['artwork'])} embedded image(s)")
     for k, v in rep["tags"].items():
         print(f"Tag:        {term_safe(k)} = {term_safe(v)}")
+    # Ogg (Vorbis, Opus, FLAC-in-Ogg) keeps its tags on the stream, not on the container.
+    for s in rep["audio_streams"]:
+        for k, v in s["tags"].items():
+            if rep["tags"].get(k) != v:
+                print(f"Tag (stream {s['index']}): {term_safe(k)} = {term_safe(v)}")
     for issue in analysis["warnings"] + analysis["errors"]:
         _print_issue(issue)
     check = out.get("decode_check")

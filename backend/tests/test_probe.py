@@ -693,3 +693,28 @@ def test_non_utf8_name_of_an_unreadable_file_does_not_leak_its_path(tmp_path, me
     message = str(exc.value)
     message.encode("utf-8")
     assert str(tmp_path) not in message and "br\\xf6ken.wav" in message
+
+
+@pytest.mark.parametrize(
+    ("ext", "fmt", "codec_args"),
+    [("ul", "mulaw", ("-c:a", "pcm_mulaw")), ("al", "alaw", ("-c:a", "pcm_alaw")), ("sw", "s16le", ("-ac", "2", "-ar", "48000"))],
+)
+def test_headerless_formats_are_reported_as_assumptions_not_facts(tmp_path, ext, fmt, codec_args):
+    """A raw file stores no rate or channel count: what FFmpeg shows is its default, chosen from the extension."""
+    path = tmp_path / f"raw.{ext}"
+    ffmpeg("-f", "lavfi", "-i", "sine=440:r=8000:d=2", *codec_args, "-f", fmt, str(path))
+    env = probe_file(path)
+    issue = next(w for w in env.analysis.warnings if w.code == "headerless_format_assumed")
+    assert issue.severity == "warning" and "44100 Hz" in issue.message and "extension" in issue.message
+    assert env.analysis.results.audio_streams[0].sample_rate_hz == 44100  # the decode really uses it, so it is shown
+
+
+def test_any_bytes_under_a_raw_extension_get_the_same_warning(tmp_path):
+    path = tmp_path / "notes.ul"
+    path.write_text("This is not audio. " * 200)
+    assert "headerless_format_assumed" in codes(probe_file(path))
+
+
+def test_files_with_a_header_do_not_get_the_headerless_warning(media):
+    for key in ("mono_s16", "flac", "mp3"):
+        assert "headerless_format_assumed" not in codes(probe_file(media[key]))

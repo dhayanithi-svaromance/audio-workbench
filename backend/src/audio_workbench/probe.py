@@ -53,6 +53,14 @@ PACKET_SCAN_TIMEOUT_SECONDS = 60
 MAX_TAG_VALUE_CHARS = 2000
 MAX_PROBE_MESSAGES = 5
 LOW_PROBE_SCORE = 25
+#: Formats that are nothing but samples: no header, so no sample rate, channel count or sample
+#: format is stored. FFmpeg picks them by file extension and fills in defaults (or the usual
+#: telephone rate), which says nothing about the recording.
+HEADERLESS_FORMATS = frozenset(
+    {"alaw", "mulaw", "vidc", "g722", "g726", "g726le", "sln"}
+    | {f"{kind}{bits}{order}" for kind in "su" for bits in (16, 24, 32) for order in ("le", "be")}
+    | {"s8", "u8", "f32le", "f32be", "f64le", "f64be"}
+)
 # A declared stream bitrate within this fraction of the whole-file bitrate is accepted without
 # further work. Otherwise the packet sizes are measured, and the declared value is kept only if
 # it is within BITRATE_CONFIRM_TOLERANCE of the measurement (short files differ by a few per
@@ -574,6 +582,24 @@ def build_technical_report(
             Issue(
                 code="low_probe_score",
                 message=f"FFprobe's container detection score is low ({container.probe_score}/100); the format may be guessed.",
+            )
+        )
+    if container.format_name in HEADERLESS_FORMATS:
+        first = audio[0] if audio else None
+        assumed = (
+            f"{first.sample_rate_hz} Hz, {first.channels} channel(s), codec {first.codec_name}"
+            if first is not None else "its defaults"
+        )
+        issues.append(
+            Issue(
+                code="headerless_format_assumed",
+                message=(
+                    f"'{container.format_name}' is a headerless format: the file holds only sample data and stores "
+                    "no sample rate, channel count or sample format. FFmpeg chose this format from the file "
+                    f"extension alone and assumed {assumed}. The sample rate, channel count, duration, bitrate and "
+                    "everything measured on the timeline are right only if that assumption is; any file at all, "
+                    "audio or not, is accepted under this extension."
+                ),
             )
         )
     if container.duration_seconds is None:
