@@ -1,11 +1,14 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { getWaveform, type Envelope, type OpenedFile, type WaveformPeaks } from "../api";
-import { formatBitrate, formatBytesShort, formatChannels, formatSampleRate, formatTime, MISSING } from "../format";
-import { fullView, normalizeSelection, zoomView, type Selection, type View } from "../timeline";
+import { formatBitrate, formatBytesShort, formatChannels, formatCount, formatSampleRate, formatTime, MISSING } from "../format";
+import { durationSummary, type DecodeState } from "../summary";
+import { fullView, type Selection, type View } from "../timeline";
 import { usePlayer } from "../usePlayer";
 import { Issues } from "./Issues";
+import { SelectionFields } from "./SelectionFields";
 import { bitDepthText, TechnicalPanel } from "./TechnicalPanel";
-import { Waveform } from "./Waveform";
+import { Transport } from "./Transport";
+import { Waveform, type ViewUpdate } from "./Waveform";
 
 const WAVEFORM_BUCKETS = 8000;
 
@@ -14,6 +17,11 @@ export type Tab = "overview" | "technical";
 interface Props {
   file: OpenedFile;
   tab: Tab;
+  /**
+   * False while another file is being shown. The view stays mounted (hidden) so its
+   * selection, zoom, loop and playhead are still there on return; its audio is released.
+   */
+  active?: boolean;
 }
 
 type WaveState =
@@ -21,14 +29,20 @@ type WaveState =
   | { status: "ready"; envelope: Envelope<WaveformPeaks> }
   | { status: "error"; message: string };
 
-export function FileView({ file, tab }: Props) {
+export function FileView({ file, tab, active = true }: Props) {
   const rep = file.technical.analysis.results;
   const stream = rep.audio_streams[0];
   const [wave, setWave] = useState<WaveState>({ status: "loading" });
   const [selection, setSelection] = useState<Selection | null>(null);
   const [loop, setLoop] = useState(false);
   const [view, setView] = useState<View | null>(null);
-  const player = usePlayer(file.playback.url, selection, loop);
+  // The selection while it is being dragged; undefined when no drag is in progress.
+  const [preview, setPreview] = useState<Selection | null | undefined>(undefined);
+  const shownSelection = preview !== undefined ? preview : selection;
+  const changeView = useCallback(
+    (update: ViewUpdate) => setView((v) => (v === null ? v : typeof update === "function" ? update(v) : update)),
+    [],
+  );
 
   useEffect(() => {
     if (!stream) {
@@ -53,21 +67,20 @@ export function FileView({ file, tab }: Props) {
   const envelope = wave.status === "ready" ? wave.envelope : null;
   const peaks = envelope?.analysis.results ?? null;
   const duration = peaks?.decoded_duration_seconds ?? 0;
+  // Nothing was decoded: there is no timeline to draw and nothing to play.
+  const hasSamples = peaks !== null && peaks.decoded_frames > 0 && duration > 0;
+  const decodeState: DecodeState = !stream ? "none" : wave.status === "loading" ? "pending" : wave.status === "ready" ? "done" : "failed";
+  const durationCell = durationSummary(decodeState, peaks ? duration : null, rep.container.duration_seconds);
+  // Audio is only requested for a file with decoded samples, and only while its view is shown.
+  const player = usePlayer(active && hasSamples ? file.playback.url : null, selection, loop);
   const issues = [
     ...file.technical.analysis.errors,
     ...file.technical.analysis.warnings,
     ...(envelope ? [...envelope.analysis.errors, ...envelope.analysis.warnings] : []),
   ];
 
-  const setSelectionEdge = (edge: "start" | "end", value: string) => {
-    const n = Number(value);
-    if (!Number.isFinite(n)) return;
-    const current = selection ?? { start: 0, end: duration };
-    setSelection(normalizeSelection(edge === "start" ? n : current.start, edge === "end" ? n : current.end, duration));
-  };
-
   return (
-    <article className="file-view" aria-label={file.display_name}>
+    <article className="file-view" aria-label={file.display_name} hidden={!active}>
       <header className="file-header">
         <h2>{file.display_name}</h2>
         <dl className="summary">
@@ -91,12 +104,12 @@ export function FileView({ file, tab }: Props) {
             <dd>{stream ? bitDepthText(stream) : MISSING}</dd>
           </div>
           <div>
-            <dt>Bitrate</dt>
+            <dt>Bitrate (declared)</dt>
             <dd>{formatBitrate(stream?.bitrate_bps)}</dd>
           </div>
           <div>
-            <dt>Duration</dt>
-            <dd>{formatTime(peaks ? duration : rep.container.duration_seconds)}</dd>
+            <dt>{durationCell.label}</dt>
+            <dd>{formatTime(durationCell.seconds)}</dd>
           </div>
           <div>
             <dt>Size</dt>
@@ -117,81 +130,33 @@ export function FileView({ file, tab }: Props) {
             <span>{wave.message}</span>
           </p>
         )}
-        {peaks && view && (
+        {peaks && !hasSamples && (
+          <p className="muted" role="status">
+            No audio samples were decoded from this file, so there is no waveform to show and nothing to play.
+          </p>
+        )}
+        {peaks && hasSamples && view && (
           <>
             <Waveform
               peaks={peaks}
               duration={duration}
               view={view}
-              selection={selection}
-              currentTime={player.currentTime}
-              onSeek={player.seek}
+              selection={shownSelection}
+              player={player}
               onSelect={setSelection}
-              onViewChange={setView}
-              onTogglePlay={player.toggle}
+              onSelectionPreview={setPreview}
+              onViewChange={changeView}
             />
-            <div className="transport">
-              <button
-                type="button"
-                className="button button-primary play"
-                onClick={player.toggle}
-                disabled={player.status !== "ready"}
-                aria-pressed={player.playing}
-              >
-                {player.playing ? "Pause" : selection ? "Play selection" : "Play"}
-              </button>
-              <output className="clock" aria-label="Playhead position">
-                {formatTime(player.currentTime)} <span className="muted">/ {formatTime(duration)}</span>
-              </output>
-              <label className="check">
-                <input type="checkbox" checked={loop} onChange={(e) => setLoop(e.target.checked)} /> Loop selection
-              </label>
-              <span className="spacer" />
-              <div className="button-group" role="group" aria-label="Zoom">
-                <button type="button" className="button" onClick={() => setView(zoomView(view, 2, player.currentTime, duration))}>
-                  Zoom in
-                </button>
-                <button type="button" className="button" onClick={() => setView(zoomView(view, 0.5, player.currentTime, duration))}>
-                  Zoom out
-                </button>
-                <button type="button" className="button" onClick={() => setView(fullView(duration))}>
-                  Fit
-                </button>
-              </div>
-            </div>
-            <div className="selection-row">
-              <span className="field-label">Selection</span>
-              <label>
-                Start (s)
-                <input
-                  type="number"
-                  min={0}
-                  max={duration}
-                  step={0.001}
-                  value={selection ? Number(selection.start.toFixed(3)) : ""}
-                  placeholder="—"
-                  onChange={(e) => setSelectionEdge("start", e.target.value)}
-                />
-              </label>
-              <label>
-                End (s)
-                <input
-                  type="number"
-                  min={0}
-                  max={duration}
-                  step={0.001}
-                  value={selection ? Number(selection.end.toFixed(3)) : ""}
-                  placeholder="—"
-                  onChange={(e) => setSelectionEdge("end", e.target.value)}
-                />
-              </label>
-              <span className="muted">
-                {selection ? `Length ${formatTime(selection.end - selection.start)}` : "Drag on the waveform to select a region."}
-              </span>
-              <button type="button" className="button" disabled={!selection} onClick={() => setSelection(null)}>
-                Clear
-              </button>
-            </div>
+            <Transport
+              player={player}
+              duration={duration}
+              view={view}
+              selection={selection}
+              loop={loop}
+              onLoopChange={setLoop}
+              onViewChange={changeView}
+            />
+            <SelectionFields selection={shownSelection} duration={duration} loop={loop} onChange={setSelection} />
             {player.status === "loading" && (
               <p className="muted small" role="status">
                 Preparing playback…
@@ -204,9 +169,16 @@ export function FileView({ file, tab }: Props) {
               </p>
             )}
             <p className="muted small">
-              {file.playback.note} Waveform resolution: one column of data per {peaks.samples_per_bucket.toLocaleString("en-US")}{" "}
-              samples ({((peaks.samples_per_bucket / peaks.sample_rate_hz) * 1000).toFixed(2)} ms); each column shows the
-              true minimum and maximum sample. Ctrl + scroll zooms, Shift + scroll pans.
+              {file.playback.note} Waveform resolution: one column of data per{" "}
+              {formatCount(peaks.samples_per_bucket, "sample")} ({((peaks.samples_per_bucket / peaks.sample_rate_hz) * 1000).toFixed(2)}{" "}
+              ms); each column shows the true minimum and maximum sample. Ctrl + scroll zooms, Shift + scroll pans; on a
+              touch screen, two fingers pan and zoom. The view follows the playhead during playback unless you have
+              scrolled away from it or zoomed in closer than a quarter of a second.
+            </p>
+            <p className="muted small">
+              Selection playback uses the browser's audio player: it normally stops within a few milliseconds after the
+              selection end (later if the browser is busy or the tab is in the background), and each loop pass restarts
+              after a short gap. It is for listening, not for sample-accurate or seamless loops.
             </p>
           </>
         )}
@@ -229,7 +201,7 @@ export function FileView({ file, tab }: Props) {
           </p>
         </section>
       ) : (
-        <TechnicalPanel file={file} waveform={envelope} />
+        <TechnicalPanel file={file} waveform={envelope} decodeState={decodeState} />
       )}
     </article>
   );
