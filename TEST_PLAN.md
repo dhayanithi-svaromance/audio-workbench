@@ -9,7 +9,7 @@ cd ../frontend && npm run typecheck && npm test    # UI types and display logic
 
 Both run in CI on every push to `main` and every pull request (Python 3.10 and 3.13, Node 20), followed by a build of the web UI. The backend tests need FFmpeg on the `PATH`.
 
-There are no automated browser tests in the repository. The UI tests run in Node and cover the pure functions the components are built on; nothing in them draws to a canvas or plays audio. See [Checked by hand](#checked-by-hand-for-this-release).
+There are no automated browser tests in the repository. The UI tests run in Node. They cover the pure functions the components are built on, some components called as functions or rendered to static HTML, and the rules in the stylesheet; nothing in them draws to a canvas or plays audio. See [Checked by hand](#checked-by-hand-for-this-release).
 
 ## Test corpus
 
@@ -41,7 +41,7 @@ All of these are synthetic. They prove that the measurements are computed correc
 |---|---|
 | FFprobe values agree with known fixtures | `test_probe.py` |
 | Bit depth is stated only for lossless codecs; bitrate and duration say where they come from; unknown values are null, not zero | `test_probe.py`, `test_scan_export.py`, `test_cli.py` |
-| Audio data missing from the end is measured exactly from the header (WAV, RF64, Wave64, AIFF); a streamed WAV is not called truncated; a missing Ogg end-of-stream page is a warning | `test_container_check.py`, `test_probe.py` |
+| Audio data missing from the end is measured exactly from the header (WAV, RF64, Wave64, AIFF); a streamed WAV is not called truncated; a missing Ogg end-of-stream page is a warning; a WAV whose data chunk declares less audio than follows it is reported (`undeclared_data`) | `test_container_check.py`, `test_probe.py` |
 | Headerless raw formats are reported as assumptions, not facts | `test_probe.py` |
 | FFmpeg and FFprobe open the named file and nothing else: playlists, concat scripts, image-sequence patterns and synthesised audio are refused | `test_media.py` (each attack is first shown to work against plain `ffprobe` on the installed build, otherwise that case is skipped), `test_decode.py` |
 | Frequency and cents calculations pass known-value tests | `test_maths.py` (octave, fifth = 701.955 c, semitone = 100 c, invalid input) |
@@ -54,23 +54,24 @@ All of these are synthetic. They prove that the measurements are computed correc
 | Corrupt, truncated and mislabelled files | `test_probe.py`, `test_decode.py`, `test_api.py` |
 | No absolute paths in reports or errors | `test_probe.py`, `test_scan_export.py`, `test_api.py`, `test_media.py`, `test_jobs.py` |
 | Hostile file names are not treated as options or protocols | `test_probe.py`, `test_media.py` |
-| Terminal output carries no escape sequences from file names or tags; names that are not UTF-8 do not stop `probe` or `scan` | `test_cli.py`, `test_media.py`, `test_probe.py`, `test_scan_export.py` |
-| CLI exit statuses, one-line errors, `probe --json` shape | `test_cli.py` |
+| Terminal output carries no escape sequences from file names or tags; JSON printed to standard output escapes bidirectional-override and C1 control characters; names that are not UTF-8 do not stop `probe` or `scan` | `test_cli.py`, `test_media.py`, `test_probe.py`, `test_scan_export.py` |
+| CLI exit statuses, one-line errors, `probe --json` shape; output that cannot be written to standard output is exit status 1 | `test_cli.py` |
 | `serve` rejects senseless limits, stops cleanly on a signal and removes its workspace; a workspace left by a dead service is swept | `test_cli.py`, `test_api.py` |
-| Streaming peak computation equals a direct computation | `test_decode.py` (random data, irregular chunk sizes) |
+| Streaming peak computation equals a direct computation; the per-channel extremes, peak reduction and peak rounding equal reference implementations (NaN, infinities, ties, denormals, the float32 extremes) | `test_decode.py` (random data, irregular chunk sizes) |
 | Every channel is decoded bit-exactly, unmixed, for 18 declared layouts of up to 8 channels and for undeclared layouts of up to 32 channels; more than 64 channels is refused with a reason | `test_decode.py` |
-| Non-finite samples are counted and replaced; samples above full scale are reported, not hidden | `test_decode.py`, `test_api.py` |
-| Lossy encoder padding is not flagged as a duration mismatch; a missing second is | `test_decode.py` |
-| Decode cache: waveform views are exact at every zoom; size and free-space limits; a truncated cache is detected | `test_pcmstore.py`, `test_api.py` |
-| Job queue: progress, cancel while queued and while running, cancel racing completion, cancel hook for blocking reads, deduplication and retry, newest request first, bounded history, shutdown, many threads at once | `test_jobs.py` (no sleeps: the tests use gates and an inline mode) |
+| Non-finite samples are counted and replaced; a finite 64-bit float sample beyond the 32-bit range is not called NaN or infinity; samples above full scale are reported, not hidden | `test_decode.py`, `test_api.py` |
+| Lossy encoder padding is not flagged as a duration mismatch; a missing second is. Durations taken from timestamps (MPEG-TS, Ogg, chained Ogg) and Matroska audio that starts after 0 are not called a mismatch; a cut Matroska file still is | `test_decode.py` |
+| A decoder killed by a signal from outside is a failure (`decoder_killed`), not a short file; a cancel that kills it stays a cancel | `test_decode.py` |
+| Decode cache: waveform views are exact at every zoom, and fine views read in bounded blocks give the same result; size and free-space limits; a truncated cache is detected | `test_pcmstore.py`, `test_api.py` |
+| Job queue: progress, cancel while queued and while running, cancel racing completion, cancel hook for blocking reads, deduplication and retry, newest request first, bounded history, jobs of a closed file leaving the history when they end, shutdown, many threads at once | `test_jobs.py` (no sleeps: the tests use gates and an inline mode) |
 | Jobs through the API: listing, cancel, retry, the error code of a failed job, closing a file while its job runs | `test_api.py` |
 | Spectrogram known answers: frame geometry, a bin-centre sine at 0 dBFS, scalloping between bins, DC and Nyquist not doubled, an impulse in the right column, two tones 100 dB apart, levels above full scale, the 16-bit dither floor, the level-code quantiser | `test_spectrogram.py` (NumPy only, no FFmpeg) |
 | Spectrogram tiles equal a brute-force maximum at every zoom and do not change when panned; channels never cancel; results do not depend on the thread count; cancel and limits leave no files | `test_spectrogram.py` |
-| Spectrogram through the API, including an antiphase stereo file; only two spectrograms kept per file | `test_api.py` |
+| Spectrogram through the API, including an antiphase stereo file; only two spectrograms kept per file; deleting an evicted one never touches its rebuild; one whose files can no longer be read is computed again on request; the log-scale lower frequency has a floor | `test_api.py` |
 | Playback: proxy has the same sample count as the analysis and carries every channel unmixed; refused above 8 channels; originals a browser cannot play are not offered; clipping in the proxy is disclosed | `test_api.py` |
-| Service rejects foreign `Host` headers, wrong content types, oversized uploads, and uploads or decodes that cannot fit on the disk | `test_api.py` |
-| Byte-range requests work for playback | `test_api.py` |
-| No page loads third-party scripts; without a built UI the root page explains itself | `test_api.py` |
+| Service rejects foreign `Host` headers, state-changing requests from other web pages, wrong content types, oversized uploads, other request bodies over 64 KiB, and uploads or decodes that cannot fit on the disk | `test_api.py` |
+| Byte-range requests work for playback, and `HEAD` for the original file; a wrong method gets `405` with the methods the route takes; the OpenAPI description declares the error body | `test_api.py` |
+| No page loads third-party scripts; every response forbids framing and cross-origin embedding; `index.html` is revalidated and hashed assets are cached; without a built UI the root page explains itself | `test_api.py` |
 | The licence text is inside the Python package | `test_packaging.py` (needs Python 3.11 or newer; skipped on 3.10) |
 
 Web UI logic, tested in Node with Vitest:
@@ -79,10 +80,14 @@ Web UI logic, tested in Node with Vitest:
 |---|---|
 | `timeline.test.ts` | Time↔pixel↔bucket mapping, zoom and pan limits, following the playhead |
 | `waveformDetail.test.ts` | When a zoomed view needs finer data from the service and for which range |
-| `spectrogram.test.ts` | Level codes to dBFS and to colours, tile requests and placement, the frequency axis, what the cell under the pointer covers, and the row-to-bin mapping against cases stored in `spectrogram.fixtures.json` |
-| `playback.test.ts`, `selectionEdit.test.ts` | Rules for playing and looping a selection; editing a selection by typing |
-| `api.test.ts`, `serviceState.test.ts` | An unreachable service is reported in plain words; closing a file; listing the files the service holds; the service state the page keeps |
-| `fileList.test.ts`, `summary.test.ts`, `format.test.ts`, `reportExport.test.ts` | The list of open files and its sync with the service after a reload or restart; how the duration in the header is labelled; number and unit formatting; the exported technical report |
+| `spectrogram.test.ts` | Level codes to dBFS and to colours, the window sizes offered, tile requests and placement, the frequency axis, what the cell under the pointer covers, and the row-to-bin mapping against cases stored in `spectrogram.fixtures.json` |
+| `playback.test.ts`, `selectionEdit.test.ts`, `playerEngine.test.ts` | Rules for playing and looping a selection; editing a selection by typing; the player against a stand-in audio element and clock (loading, play and pause, the selection end and loop without animation frames) |
+| `waveformKeys.test.ts`, `colourScheme.test.ts` | Keys on the waveform, with Ctrl, ⌘ and Alt combinations left to the browser; following the system's light or dark scheme |
+| `api.test.ts`, `serviceState.test.ts`, `session.test.ts` | An unreachable service is reported in plain words; closing a file; listing the files the service holds; the service state the page keeps; health checks, opening and closing, and files closed or opened in another tab, against a stand-in service and clock |
+| `jobs.test.ts` | Following a job to its end, failures and cancels, a forgotten job, aborts, a job started for a request abandoned before its answer, and checks on spectrogram tiles |
+| `fileList.test.ts`, `droppedFiles.test.ts`, `summary.test.ts`, `format.test.ts`, `reportExport.test.ts` | The list of open files and its sync with the service after a reload or restart; dropped folders are named, not sent; how the duration in the header is labelled; number and unit formatting; the exported technical report |
+| `App.test.ts`, `components/FileView.test.ts`, `components/SelectionFields.test.ts`, `components/TechnicalPanel.test.ts`, `components/Transport.test.ts` | The page, the file header, the Start and End fields, the technical panel and its export button, and the transport, rendered or called without a browser |
+| `styles.test.ts` | Contrast of field edges and the playhead (at least 3:1 in both colour schemes); the word 'planned' stays visible at every width |
 
 `spectrogram.fixtures.json` holds outputs of the Python row-mapping and default-window functions. Only the TypeScript test reads it; no test regenerates it from the Python engine. For this release the six row-mapping cases were recomputed with `audio_workbench.spectrogram.row_bins` and agree.
 

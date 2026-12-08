@@ -78,7 +78,7 @@ Decoded audio is kept as 32-bit float, 4 bytes per sample per channel. For a ten
 | `AWB_STATIC_DIR` | `frontend/dist` in a source checkout | Folder holding the built web UI. |
 | `AWB_FFMPEG`, `AWB_FFPROBE` | found on `PATH` | The FFmpeg programs to run. |
 
-`serve` stops on Ctrl-C, on `SIGTERM` and when its terminal is closed; in each case running jobs are cancelled and the workspace is deleted. A workspace left behind by a service that crashed is removed at the next start. A limit that makes no sense (`--max-upload-mb 0`, `AWB_MAX_UPLOAD_MB=abc`) is refused with a one-line message. If the web UI has not been built, `serve` says so, serves the API, and shows a page with the build command.
+`serve` stops on Ctrl-C, on `SIGTERM` and when its terminal is closed; in each case running jobs are cancelled and the workspace is deleted. A workspace left behind by a service that crashed is removed at the next start. A limit that makes no sense (`--max-upload-mb 0`, `AWB_MAX_UPLOAD_MB=abc`) is refused with a one-line message. If no built web UI is found, `serve` says so, serves the API, and shows a page that gives the build command for a source checkout and, for an installed copy, `AWB_STATIC_DIR`.
 
 ## Command line
 
@@ -101,7 +101,7 @@ What `scan` reads and writes:
 - An existing report is replaced only with `--force`. Ctrl-C stops the scan and still writes the files finished so far. If a report cannot be written after the scan, the JSON goes to standard output instead.
 - Exports contain paths relative to the scanned folder, never absolute paths. CSV cells that a spreadsheet would run as a formula are prefixed with an apostrophe.
 
-`probe --json` prints the result envelope itself; with `--deep` it adds a `decode_check` object. Exit status is 0 when nothing is wrong, 1 when a file is unreadable or has an error-level finding (`probe`) or the scan could not run or write its report (`scan`), 2 for a usage error and 130 when interrupted. The details are in [docs/result-schema.md](docs/result-schema.md).
+`probe --json` prints the result envelope itself; with `--deep` it adds a `decode_check` object. Exit status is 0 when nothing is wrong, 1 when a file is unreadable or has an error-level finding (`probe`), the scan could not run or write its report (`scan`), or standard output could not be written, 2 for a usage error and 130 when interrupted. The details are in [docs/result-schema.md](docs/result-schema.md).
 
 Example of what the inspector catches — an MP3 that was renamed to `.wav`:
 
