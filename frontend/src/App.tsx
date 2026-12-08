@@ -1,7 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { closeFile, getHealth, openFile, type Health, type OpenedFile } from "./api";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import {
+  closeFile,
+  getFile,
+  getHealth,
+  listFiles,
+  onServiceUnreachable,
+  openFile,
+  ServiceUnreachableError,
+  type Health,
+  type OpenedFile,
+} from "./api";
 import { DropZone } from "./components/DropZone";
 import { FileView, type Tab } from "./components/FileView";
+import { emptyFileList, fileListReducer, type FileListAction, type FileListState } from "./fileList";
 
 /** The product's sections (spec §5). Only implemented sections are enabled. */
 const SECTIONS: { id: Tab | null; label: string; phase?: number }[] = [
@@ -18,6 +29,13 @@ const SECTIONS: { id: Tab | null; label: string; phase?: number }[] = [
   { id: null, label: "Batch", phase: 1 },
 ];
 
+/** How often the service is asked whether it is still there. */
+const HEALTH_INTERVAL_MS = 5_000;
+/** While it is not reachable, ask more often so the page recovers quickly. */
+const HEALTH_RETRY_MS = 3_000;
+/** A health check that has not answered after this long counts as unreachable. */
+const HEALTH_TIMEOUT_MS = 8_000;
+
 interface Pending {
   key: string;
   name: string;
@@ -27,23 +45,97 @@ interface Pending {
 
 type ServiceState = { status: "checking" } | { status: "ok"; health: Health } | { status: "down" };
 
+const reducer = (state: FileListState<OpenedFile>, action: FileListAction<OpenedFile>) => fileListReducer(state, action);
+
 export default function App() {
   const [service, setService] = useState<ServiceState>({ status: "checking" });
-  const [files, setFiles] = useState<OpenedFile[]>([]);
+  const [list, dispatch] = useReducer(reducer, undefined, emptyFileList<OpenedFile>);
   const [pending, setPending] = useState<Pending[]>([]);
-  const [activeId, setActiveId] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("overview");
+  // False until the service has been asked once what it holds: before that, "no files" is not known.
+  const [listKnown, setListKnown] = useState(false);
   const counter = useRef(0);
+  const listRef = useRef(list);
+  listRef.current = list;
+
+  // ------------------------------------------------------------ service status
+  // The badge must describe the service as it is now, not as it was at page load:
+  // it is checked on a timer, when the page becomes visible again, and at once
+  // whenever any request fails to reach the service.
+  const checkHealth = useCallback(async (): Promise<boolean> => {
+    // A service that accepts the connection but never answers is not "running" either.
+    const controller = new AbortController();
+    const giveUp = setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS);
+    try {
+      const health = await getHealth(controller.signal);
+      setService({ status: "ok", health });
+      return true;
+    } catch {
+      setService({ status: "down" });
+      return false;
+    } finally {
+      clearTimeout(giveUp);
+    }
+  }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
-    getHealth(controller.signal)
-      .then((health) => setService({ status: "ok", health }))
-      .catch(() => {
-        if (!controller.signal.aborted) setService({ status: "down" });
-      });
-    return () => controller.abort();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    const run = async () => {
+      clearTimeout(timer);
+      const ok = await checkHealth();
+      clearTimeout(timer);
+      if (!stopped) timer = setTimeout(run, ok ? HEALTH_INTERVAL_MS : HEALTH_RETRY_MS);
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void run();
+    };
+    const unsubscribe = onServiceUnreachable(() => {
+      setService({ status: "down" });
+      clearTimeout(timer);
+      if (!stopped) timer = setTimeout(run, HEALTH_RETRY_MS);
+    });
+    void run();
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("online", onVisible);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      unsubscribe();
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("online", onVisible);
+    };
+  }, [checkHealth]);
+  // ------------------------------------------------- files held by the service
+  // The service keeps every opened copy until it is closed. Whenever the service is
+  // (re)connected - page load, reload, or after it was unreachable - the list is
+  // compared with what it holds, so copies from before a reload can be seen and
+  // closed, and files a restarted service no longer has are not shown as open.
+  const syncFiles = useCallback(async () => {
+    const known = listRef.current.files.map((f) => f.file_id);
+    try {
+      const held = await listFiles();
+      const unknown = held.filter((h) => !known.includes(h.file_id));
+      const adopted: OpenedFile[] = [];
+      for (const h of unknown) {
+        try {
+          adopted.push(await getFile(h.file_id));
+        } catch (err) {
+          // Closed in the meantime (404) is fine; an unreachable service ends the sync.
+          if (err instanceof ServiceUnreachableError) return;
+        }
+      }
+      dispatch({ type: "synced", known, held: held.map((h) => h.file_id), adopted });
+      setListKnown(true);
+    } catch {
+      /* Unreachable or failing service: the health check reports it; sync runs again on reconnect. */
+    }
   }, []);
+
+  const serviceOk = service.status === "ok";
+  useEffect(() => {
+    if (serviceOk) void syncFiles();
+  }, [serviceOk, syncFiles]);
 
   // Files are opened one after another; a failure is recorded and the rest continue.
   const handleFiles = useCallback(async (incoming: File[]) => {
@@ -52,8 +144,7 @@ export default function App() {
     for (const { file, key } of jobs) {
       try {
         const opened = await openFile(file);
-        setFiles((f) => [...f, opened]);
-        setActiveId((current) => current ?? opened.file_id);
+        dispatch({ type: "opened", file: opened });
         setPending((p) => p.filter((x) => x.key !== key));
       } catch (err) {
         const message = err instanceof Error ? err.message : "Could not open the file.";
@@ -62,14 +153,42 @@ export default function App() {
     }
   }, []);
 
-  const handleClose = (fileId: string) => {
-    void closeFile(fileId);
-    const rest = files.filter((x) => x.file_id !== fileId);
-    setFiles(rest);
-    if (activeId === fileId) setActiveId(rest[0]?.file_id ?? null);
-  };
+  const handleClose = useCallback(
+    (fileId: string) => {
+      dispatch({ type: "closed", fileId });
+      closeFile(fileId).catch((err: unknown) => {
+        // Unreachable: the health check takes over, and the list is compared again on
+        // reconnect. Any other failure means the service may still hold the copy, so
+        // compare now and show it again rather than pretend it was deleted.
+        if (!(err instanceof ServiceUnreachableError)) void syncFiles();
+      });
+    },
+    [syncFiles],
+  );
 
-  const active = files.find((f) => f.file_id === activeId) ?? null;
+  // A file dropped outside the drop zone must not make the browser navigate to it
+  // (which would discard the session): take it as a file to open instead.
+  useEffect(() => {
+    const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes("Files");
+    const onDragOver = (e: DragEvent) => {
+      if (hasFiles(e)) e.preventDefault();
+    };
+    const onDrop = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      const handled = e.defaultPrevented; // a drop zone already took it
+      e.preventDefault();
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      if (!handled && files.length > 0) void handleFiles(files);
+    };
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("drop", onDrop);
+    };
+  }, [handleFiles]);
+
+  const { files, activeId, visited, lost } = list;
   const tools = service.status === "ok" ? service.health.tools : null;
 
   return (
@@ -86,8 +205,9 @@ export default function App() {
 
       {service.status === "down" && (
         <p className="banner" role="alert">
-          The Audio Workbench service is not running on this computer. Start it with{" "}
-          <code>audio-workbench serve</code> and reload this page.
+          The Audio Workbench service on this computer is not reachable, so files cannot be opened, decoded or played
+          right now. Start it with <code>audio-workbench serve</code>; this page reconnects by itself. A restarted
+          service starts with an empty workspace, so files have to be opened again.
         </p>
       )}
 
@@ -107,8 +227,12 @@ export default function App() {
                     {s.label}
                   </button>
                 ) : (
-                  <span className="section section-planned" aria-disabled="true" title={`Planned for phase ${s.phase}`}>
-                    {s.label} <span className="planned">planned · phase {s.phase}</span>
+                  // Not built yet: said in words (visible at every width), never by colour alone.
+                  <span className="section section-planned">
+                    {s.label}{" "}
+                    <span className="planned">
+                      planned<span className="planned-phase"> · phase {s.phase}</span>
+                    </span>
                   </span>
                 )}
               </li>
@@ -116,7 +240,11 @@ export default function App() {
           </ul>
 
           <h2 className="sidebar-title">Open files</h2>
-          {files.length === 0 && pending.length === 0 && <p className="muted small">None yet.</p>}
+          {files.length === 0 && pending.length === 0 && (
+            <p className="muted small" role="status">
+              {listKnown ? "None yet." : service.status === "down" ? "Not known while the service is unreachable." : "Checking…"}
+            </p>
+          )}
           <ul className="files">
             {files.map((f) => (
               <li key={f.file_id} className={f.file_id === activeId ? "file file-active" : "file"}>
@@ -124,7 +252,7 @@ export default function App() {
                   type="button"
                   className="file-name"
                   aria-current={f.file_id === activeId ? "true" : undefined}
-                  onClick={() => setActiveId(f.file_id)}
+                  onClick={() => dispatch({ type: "activated", fileId: f.file_id })}
                   title={f.display_name}
                 >
                   {f.display_name}
@@ -152,7 +280,7 @@ export default function App() {
                     type="button"
                     className="file-close"
                     aria-label={`Dismiss ${p.name}`}
-                    onClick={() => setPending((list) => list.filter((x) => x.key !== p.key))}
+                    onClick={() => setPending((items) => items.filter((x) => x.key !== p.key))}
                   >
                     ×
                   </button>
@@ -160,15 +288,35 @@ export default function App() {
               </li>
             ))}
           </ul>
+          {lost.length > 0 && (
+            <div className="file file-failed">
+              <span className="file-name">
+                <span className="file-status" role="status">
+                  No longer held by the service (it was restarted, or the file was closed elsewhere): {lost.join(", ")}.
+                  Open {lost.length === 1 ? "it" : "them"} again to continue.
+                </span>
+              </span>
+              <button
+                type="button"
+                className="file-close"
+                aria-label="Dismiss this notice"
+                onClick={() => dispatch({ type: "lostAcknowledged" })}
+              >
+                ×
+              </button>
+            </div>
+          )}
           {files.length > 0 && <DropZone compact onFiles={handleFiles} />}
         </nav>
 
         <main className="main">
-          {active ? (
-            <FileView key={active.file_id} file={active} tab={tab} />
-          ) : (
-            <DropZone onFiles={handleFiles} />
-          )}
+          {/* Views of files that have been shown stay mounted (hidden), so switching keeps their state. */}
+          {files
+            .filter((f) => visited.includes(f.file_id))
+            .map((f) => (
+              <FileView key={f.file_id} file={f} tab={tab} active={f.file_id === activeId} />
+            ))}
+          {files.length === 0 && (listKnown || service.status === "down") && <DropZone onFiles={handleFiles} />}
         </main>
       </div>
     </div>
