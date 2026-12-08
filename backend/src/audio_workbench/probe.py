@@ -18,6 +18,7 @@ import math
 import re
 import subprocess
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -29,11 +30,11 @@ from .media import (
     display_text,
     find_tool,
     has_undecodable_bytes,
-    is_refused_format,
+    refused_format_message,
+    refused_format_name,
     safe_input_args,
     scrub_paths,
     tool_version,
-    REFUSED_FORMAT_MESSAGE,
 )
 from .schema import (
     Analysis,
@@ -59,23 +60,41 @@ LOW_PROBE_SCORE = 25
 # cent through encoder priming and rounding alone; nominal values are typically 20 % or more off).
 BITRATE_TOLERANCE = 0.02
 BITRATE_CONFIRM_TOLERANCE = 0.05
+# How far the time covered by the packets present may differ from the declared duration
+# before it is reported. Encoder delay and padding, and a last packet whose length the
+# container does not give, account for well under a quarter of a second in intact files.
+SPAN_TOLERANCE_SECONDS = 0.25
+SPAN_TOLERANCE_RATIO = 0.005
+SUMMED_SPAN_TOLERANCE_RATIO = 0.03  # packet durations added up (rounded per packet) are less exact
+# A duration FFprobe derived from the bitrate of constant-rate audio is exact when it
+# equals the time covered by the packets to within this.
+FIXED_RATE_DURATION_TOLERANCE_SECONDS = 0.002
 
+# Codec names are FFmpeg codec names (the ``codec_name`` FFprobe prints), never decoder
+# names. tests/test_probe.py compares both tables with the lossy/lossless flags of the
+# installed FFmpeg (``ffmpeg -codecs``).
 LOSSLESS_CODECS = {
-    "flac", "alac", "wavpack", "ape", "tta", "mlp", "truehd", "shorten", "tak", "s302m",
-    "wmalossless", "ralf", "mp4als", "dst", "osq", "rka", "bonk", "wavarc",
+    "flac", "alac", "ape", "tta", "mlp", "truehd", "shorten", "tak", "s302m", "wmalossless", "ralf", "mp4als",
+    "dst", "osq", "wavarc", "apac", "atrac3al", "atrac3pal",
 }
 LOSSY_CODECS = {
-    "mp3", "mp2", "mp1", "mp3float", "mp3adu", "mp3on4", "aac", "aac_latm", "vorbis", "opus", "ac3", "eac3",
+    "mp3", "mp2", "mp1", "mp3adu", "mp3on4", "aac", "aac_latm", "vorbis", "opus", "ac3", "eac3",
     "ac4", "wmav1", "wmav2", "wmapro", "wmavoice", "amr_nb", "amr_wb", "speex", "gsm", "gsm_ms",
-    "cook", "ra_144", "ra_288", "sipr", "atrac1", "atrac3", "atrac3p", "atrac3al", "atrac3pal", "atrac9",
+    "cook", "ra_144", "ra_288", "sipr", "atrac1", "atrac3", "atrac3p", "atrac9",
     "qdm2", "qdmc", "qcelp", "evrc", "nellymoser", "g723_1", "g729", "ilbc", "aptx", "aptx_hd", "sbc",
     "codec2", "roq_dpcm", "dfpwm", "comfortnoise", "musepack7", "musepack8", "twinvq", "metasound",
     "truespeech", "dsicinaudio", "imc", "iac", "mace3", "mace6", "bmv_audio", "binkaudio_dct",
-    "binkaudio_rdft", "smackaudio", "vmdaudio", "paf_audio", "on2avc", "siren", "g728", "lc3",
+    "binkaudio_rdft", "smackaudio", "vmdaudio", "paf_audio", "avc", "siren", "g728", "lc3",
     "interplay_dpcm", "xan_dpcm", "sol_dpcm", "sdx2_dpcm", "gremlin_dpcm", "derf_dpcm", "cbd2_dpcm", "wady_dpcm",
+    "4gv", "8svx_exp", "8svx_fib", "acelp.kelvin", "celt", "dolby_e", "dss_sp", "dvaudio", "fastaudio", "ftr",
+    "hca", "hcom", "interplayacm", "misc4", "mpegh_3d_audio", "msnsiren", "smv", "westwood_snd1", "xma1", "xma2",
 }
-# Note: DTS is deliberately absent; DTS-HD MA is lossless while core DTS is lossy,
-# and the profile alone is not always reliable, so it is reported as "unknown".
+# Codecs with a lossless and a lossy mode under one codec name. FFprobe does not say which
+# mode a stream uses, so they are "unknown" unless something else settles it:
+# * dts: DTS-HD Master Audio is lossless, core DTS is lossy, and the profile is not always reliable;
+# * wavpack: "hybrid" mode is lossy. For a .wv file the block header says which (see _audio_stream);
+# * bonk, rka: both have a lossy mode.
+DUAL_MODE_CODECS = {"dts", "wavpack", "bonk", "rka"}
 
 # Logarithmic companding (ITU-T G.711 and Acorn VIDC): 8-bit codes for a wider linear
 # range. The original samples cannot be recovered, so these are lossy despite the "pcm_" name.
@@ -96,7 +115,7 @@ FORMAT_EXTENSIONS: dict[str, set[str]] = {
     "ogg": {".ogg", ".oga", ".opus", ".spx", ".ogx", ".ogv", ".ogm"},
     "mov,mp4,m4a,3gp,3g2,mj2": {
         ".m4a", ".m4b", ".m4r", ".m4p", ".mp4", ".m4v", ".mov", ".qt", ".3gp", ".3g2", ".3gpp", ".3gp2",
-        ".f4a", ".f4b", ".f4v", ".mj2", ".isma", ".ismv",
+        ".f4a", ".f4b", ".f4v", ".mj2", ".isma", ".ismv", ".3ga",
     },
     "aac": {".aac", ".adts"},
     "matroska,webm": {".mka", ".mkv", ".mks", ".mk3d", ".webm", ".weba"},
@@ -106,7 +125,7 @@ FORMAT_EXTENSIONS: dict[str, set[str]] = {
     "asf": {".wma", ".wmv", ".asf"},
     "ac3": {".ac3"},
     "eac3": {".eac3", ".ec3"},
-    "amr": {".amr"},
+    "amr": {".amr", ".awb"},
     "au": {".au", ".snd"},
     "dts": {".dts", ".dtshd", ".dtsma"},
     "dtshd": {".dtshd"},
@@ -142,10 +161,24 @@ class ProbeError(RuntimeError):
 # --------------------------------------------------------------------------- #
 
 
-def _tool_lines(raw: bytes, path: Path, label: str | None) -> tuple[list[str], list[str]]:
-    """Split FFprobe's log into (errors, warnings); paths scrubbed, pointer values removed."""
-    # surrogateescape keeps the bytes of a non-UTF-8 path intact so that it can be scrubbed.
-    text = scrub_paths(raw.decode("utf-8", "surrogateescape"), path, label)
+_LINE_BREAKS = re.compile("[\\r\\n\\v\\f\\x1c-\\x1e\\x85\\u2028\\u2029]")
+
+
+_INPUT = "\x00input\x00"  # stands for the input path while the log is taken apart
+
+
+def name_in_messages(name: str) -> str:
+    """The form in which a file name appears inside FFprobe messages: one line, no control characters."""
+    return sanitize_text(_LINE_BREAKS.sub(" ", name))
+
+
+def _tool_lines(text: str, name: str) -> tuple[list[str], list[str]]:
+    """Split FFprobe's log into (errors, warnings); pointer values removed.
+
+    ``text`` has the input path replaced by ``_INPUT``; it is shown as ``name``, kept on
+    one line so that a name with a line break cannot pass for a log line of its own.
+    """
+    name = name_in_messages(name)
     errors: list[str] = []
     warnings: list[str] = []
     for line in text.splitlines():
@@ -156,7 +189,8 @@ def _tool_lines(raw: bytes, path: Path, label: str | None) -> tuple[list[str], l
         message = match["text"].strip()
         if context:
             message = f"[{context}] {message}"
-        message = sanitize_text(clean_tool_message(message))
+        # The name goes in last: it is free text and must not be read as part of the log.
+        message = sanitize_text(clean_tool_message(message).replace(_INPUT, name))
         target = errors if match["level"] in _ERROR_LEVELS else warnings
         if match["level"] in _ERROR_LEVELS | {"warning"} and message not in target:
             target.append(message)
@@ -180,9 +214,15 @@ def _ffprobe(path: Path, label: str | None) -> tuple[dict[str, Any], list[str]]:
         raise ProbeError(f"FFprobe timed out after {FFPROBE_TIMEOUT_SECONDS} s") from exc
     except OSError as exc:  # pragma: no cover - environment failure
         raise MediaToolError(f"Could not run ffprobe: {exc.strerror or type(exc).__name__}") from exc
-    if is_refused_format(proc.stderr.decode("utf-8", "replace")):
-        raise ProbeError(REFUSED_FORMAT_MESSAGE)
-    errors, warnings = _tool_lines(proc.stderr, path, label)
+    # surrogateescape keeps the bytes of a non-UTF-8 path intact so that it can be scrubbed.
+    raw = proc.stderr.decode("utf-8", "surrogateescape")
+    # The refusal is looked for with the path taken out: a file name is free text and may
+    # itself contain the words, or a line break followed by them.
+    text = scrub_paths(raw.replace("\x00", ""), path, _INPUT)
+    refused = refused_format_name(text)
+    if refused is not None:
+        raise ProbeError(refused_format_message(refused))
+    errors, warnings = _tool_lines(text, label or path.name)
     if proc.returncode != 0:
         if proc.returncode < 0:
             raise ProbeError(f"FFprobe stopped unexpectedly (signal {-proc.returncode}) while reading this file")
@@ -201,21 +241,35 @@ def run_ffprobe(path: Path, *, label: str | None = None) -> dict[str, Any]:
     return _ffprobe(Path(path), label)[0]
 
 
-def measure_stream_bitrate(path: Path, stream_index: int, duration_seconds: float | None) -> int | None:
-    """Average bitrate of one stream: the sum of its packet sizes over its duration.
+@dataclass(frozen=True)
+class PacketMeasurement:
+    """What a demux-only pass over one stream found. Nothing is decoded."""
 
-    Demux-only (nothing is decoded). Returns ``None`` when it cannot be measured: no
-    duration, no packets, or FFprobe failed or timed out.
+    packets: int
+    payload_bytes: int  # size of the packets that ``seconds`` covers
+    seconds: float  # time covered by those packets
+    from_timestamps: bool  # False: timestamps were unusable, so the packet durations were added up
+
+    @property
+    def bitrate_bps(self) -> int:
+        return round(self.payload_bytes * 8 / self.seconds)
+
+
+def measure_stream_packets(path: Path, stream_index: int) -> PacketMeasurement | None:
+    """Read every packet header of one stream: how many bytes there are and how much time they cover.
+
+    Both figures come from the packets that are actually in the file, never from a
+    duration the header declares, so a file that is cut short or has a damaged header is
+    measured over the audio that is present. Returns ``None`` when there is nothing to
+    measure with: no packets, no usable packet times, or FFprobe failed or timed out.
     """
-    if not duration_seconds or duration_seconds <= 0:
-        return None
     cmd = [
         find_tool("ffprobe"),
         "-hide_banner",
         "-loglevel", "error",
         "-select_streams", str(stream_index),
-        "-show_entries", "packet=size",
-        "-of", "csv=p=0",
+        "-show_entries", "packet=pts_time,duration_time,size",
+        "-of", "compact=p=0:nk=0",
         *safe_input_args(path),
     ]
     try:
@@ -224,12 +278,53 @@ def measure_stream_bitrate(path: Path, stream_index: int, duration_seconds: floa
         return None
     if proc.returncode != 0:
         return None
-    total = 0
-    for line in proc.stdout.split():
-        size = line.split(b",", 1)[0]
-        if size.isdigit():
-            total += int(size)
-    return round(total * 8 / duration_seconds) if total > 0 else None
+    rows: list[tuple[float | None, float | None, int]] = []
+    for line in proc.stdout.decode("ascii", "replace").splitlines():
+        fields = dict(part.split("=", 1) for part in line.split("|") if "=" in part)
+        size = _int(fields.get("size"))
+        if size is None or size < 0:
+            continue
+        length = _float(fields.get("duration_time"))
+        rows.append((_float(fields.get("pts_time")), length if length is not None and length >= 0 else None, size))
+    return _measure_packets(rows)
+
+
+def _measure_packets(rows: Sequence[tuple[float | None, float | None, int]]) -> PacketMeasurement | None:
+    """Reduce (start time, duration, size) rows to a measurement; ``None`` when no time can be trusted."""
+    if not rows:
+        return None
+    total = sum(size for _, _, size in rows)
+    summed = sum(length for _, length, _ in rows if length is not None) if all(r[1] is not None for r in rows) else None
+    span = span_bytes = None
+    if all(start is not None for start, _, _ in rows):
+        first = min(start for start, _, _ in rows)  # type: ignore[type-var]
+        last_start, last_length, last_size = max(rows, key=lambda r: r[0])  # type: ignore[arg-type,return-value]
+        if last_length is None:
+            # The container does not say how long the last packet is: measure up to where it starts.
+            span, span_bytes = last_start - first, total - last_size
+        else:
+            span = max(start + (length or 0.0) for start, length, _ in rows) - first  # type: ignore[operator]
+            span_bytes = total
+    # Timestamps do not accumulate rounding, so they are preferred. Some demuxers give
+    # every packet the same timestamp; the span is then far shorter than the durations say.
+    if span is not None and span > 0 and (summed is None or span >= 0.9 * summed):
+        seconds, payload, from_timestamps = span, span_bytes, True
+    elif summed is not None and summed > 0:
+        seconds, payload, from_timestamps = summed, total, False
+    else:
+        return None
+    if not payload or payload <= 0 or not math.isfinite(seconds):
+        return None
+    return PacketMeasurement(packets=len(rows), payload_bytes=payload, seconds=seconds, from_timestamps=from_timestamps)
+
+
+def measure_stream_bitrate(path: Path, stream_index: int) -> int | None:
+    """Average bitrate of one stream over the packets present (see :func:`measure_stream_packets`).
+
+    ``None``, never 0, when it cannot be measured.
+    """
+    measured = measure_stream_packets(path, stream_index)
+    return measured.bitrate_bps if measured is not None and measured.bitrate_bps > 0 else None
 
 
 # --------------------------------------------------------------------------- #
@@ -289,6 +384,8 @@ def classify_compression(codec_name: str | None) -> str:
         return "unknown"
     if codec_name in COMPANDED_PCM_CODECS:
         return "lossy"
+    if codec_name in DUAL_MODE_CODECS:
+        return "unknown"  # one name, a lossless and a lossy mode
     if codec_name.startswith(("pcm_", "dsd_")) or codec_name in LOSSLESS_CODECS:
         return "lossless"
     if codec_name in LOSSY_CODECS or codec_name.startswith("adpcm_"):
@@ -338,6 +435,13 @@ def _bit_depth(stream: dict[str, Any], compression: str) -> tuple[int | None, st
         )
     declared = _positive_int(stream.get("bits_per_raw_sample")) or _positive_int(stream.get("bits_per_sample"))
     if compression != "lossless":
+        if codec in DUAL_MODE_CODECS:
+            return (
+                None,
+                None,
+                f"The codec '{codec}' has a lossless and a lossy mode, and FFprobe does not say which one this "
+                "stream uses, so no stored bit depth is stated.",
+            )
         if declared:
             return (
                 None,
@@ -494,13 +598,14 @@ def build_technical_report(
         duration_is_estimate=duration_is_estimate,
     )
 
+    work = _Work(path=path, streams=streams, container=container, headers=headers, issues=issues, measure=measure_bitrate)
     audio: list[AudioStreamInfo] = []
     artwork: list[ArtworkInfo] = []
     other: list[str] = []
     for s in streams:
         ctype = s.get("codec_type")
         if ctype == "audio":
-            audio.append(_audio_stream(path, s, streams, container, headers, issues, measure_bitrate, not audio))
+            audio.append(_audio_stream(work, s, is_first_audio=not audio))
         elif ctype == "video" and (s.get("disposition") or {}).get("attached_pic") == 1:
             artwork.append(
                 ArtworkInfo(
@@ -585,9 +690,9 @@ def build_technical_report(
             Issue(
                 code="duration_estimated",
                 message=(
-                    f"FFprobe estimated the duration ({container.duration_seconds:.3f} s) from the bitrate, "
-                    "because the file does not declare a usable length. It is an estimate and may be "
-                    "inaccurate; a deep decode check measures the real length."
+                    f"FFprobe derived the duration ({container.duration_seconds:.3f} s) from the bitrate and the "
+                    "file size, not from a length stored in the file. It is an estimate and may be inaccurate."
+                    f"{work.estimate_detail} A deep decode check measures the real length."
                 ),
             )
         )
@@ -623,16 +728,37 @@ def build_technical_report(
     return report, issues
 
 
-def _audio_stream(
-    path: Path,
-    s: dict[str, Any],
-    streams: list[dict[str, Any]],
-    container: ContainerInfo,
-    headers: HeaderFacts,
-    issues: list[Issue],
-    measure_bitrate: bool,
-    is_first_audio: bool,
-) -> AudioStreamInfo:
+@dataclass
+class _Work:
+    """State shared while one report is built."""
+
+    path: Path
+    streams: list[dict[str, Any]]
+    container: ContainerInfo
+    headers: HeaderFacts
+    issues: list[Issue]
+    measure: bool  # may the demux-only packet scan be run?
+    estimate_detail: str = ""  # appended to the "duration_estimated" message
+    _packets: dict[int, PacketMeasurement | None] | None = None
+
+    def packets(self, index: int) -> PacketMeasurement | None:
+        """Packet measurement of one stream, made at most once; ``None`` when not allowed or not possible."""
+        if not self.measure:
+            return None
+        if self._packets is None:
+            self._packets = {}
+        if index not in self._packets:
+            self._packets[index] = measure_stream_packets(self.path, index)
+        return self._packets[index]
+
+
+def _is_fixed_rate(codec: str | None) -> bool:
+    """Uncompressed PCM (linear or companded) and DSD: the bitrate is exact by definition."""
+    return bool(codec) and (codec or "").startswith(("pcm_", "dsd_"))
+
+
+def _audio_stream(work: _Work, s: dict[str, Any], *, is_first_audio: bool) -> AudioStreamInfo:
+    container, headers, issues = work.container, work.headers, work.issues
     index = _int(s.get("index")) or 0
     codec = s.get("codec_name")
     long_name = s.get("codec_long_name")
@@ -675,16 +801,8 @@ def _audio_stream(
             )
             codec, long_name = expected, _pcm_long_name(expected)
             sample_fmt = _PCM_DECODER_FORMATS.get(expected.removeprefix("pcm_").removesuffix("le").removesuffix("be"))
-            extent = headers.data_extent
             if wave.is_linear:
                 declared_bitrate = wave.sample_rate_hz * wave.block_align * 8
-                if extent is not None and extent.present_frames is not None:
-                    duration = extent.present_frames / wave.sample_rate_hz
-                    duration_source = "header"
-                    stream_duration_is_estimate = False
-                    container.duration_seconds = duration
-                    if duration > 0:
-                        container.overall_bitrate_bps = round(path.stat().st_size * 8 / duration)
         if valid_bits is not None and valid_bits < wave.bits_per_sample:
             extra_note = (
                 f"{valid_bits} valid bits in a {wave.bits_per_sample}-bit container (WAVE_FORMAT_EXTENSIBLE): each "
@@ -692,10 +810,49 @@ def _audio_stream(
                 "meaningful."
             )
 
+    # ---- Duration of uncompressed PCM in a WAVE file: the header is exact where FFprobe guesses ----
+    # FFprobe does not use the Wave64 data size, and for a WAVE file that is cut short, streamed
+    # or mis-identified it derives the duration from the bitrate. The frames that are present,
+    # counted from the header, are exact.
+    extent = headers.data_extent if wave is not None else None
+    if (
+        wave is not None and wave.is_linear and extent is not None and extent.present_frames is not None
+        and codec and codec.startswith("pcm_") and codec not in COMPANDED_PCM_CODECS
+        and (override is not None or stream_duration_is_estimate)
+    ):
+        duration = extent.present_frames / wave.sample_rate_hz
+        duration_source = "header"
+        stream_duration_is_estimate = False
+        container.duration_seconds = duration
+        container.duration_is_estimate = False
+        if override is not None and duration > 0:
+            container.overall_bitrate_bps = round(work.path.stat().st_size * 8 / duration)
+
+    # ---- Other constant-rate audio whose duration FFprobe derived from the bitrate ----
+    # (file size - header) / byte rate is exact when everything after the header is audio.
+    # The packets say whether it is: when they cover the same time, nothing was estimated.
+    if stream_duration_is_estimate and _is_fixed_rate(codec) and duration is not None:
+        packets = work.packets(index)
+        if packets is not None and packets.from_timestamps:
+            if abs(packets.seconds - duration) <= FIXED_RATE_DURATION_TOLERANCE_SECONDS:
+                stream_duration_is_estimate = False
+                if len(work.streams) == 1:
+                    container.duration_is_estimate = False
+            else:
+                work.estimate_detail = f" The audio packets present cover {packets.seconds:.3f} s."
+
     compression = classify_compression(codec)
+    mode_note: str | None = None
+    if codec == "wavpack" and is_first_audio and container.format_name == "wv" and headers.wavpack_hybrid is not None:
+        # The block header settles what the codec name leaves open.
+        compression = "lossy" if headers.wavpack_hybrid else "lossless"
+        if headers.wavpack_hybrid:
+            mode_note = (
+                "WavPack hybrid mode: this file on its own is lossy. A correction file (.wvc), if one exists, "
+                "is not read."
+            )
     depth, depth_type, depth_note = _bit_depth({**s, "codec_name": codec, "sample_fmt": sample_fmt}, compression)
-    if extra_note:
-        depth_note = f"{depth_note} {extra_note}" if depth_note else extra_note
+    depth_note = " ".join(note for note in (mode_note, depth_note, extra_note) if note) or None
 
     if sample_rate is None or channels is None:
         missing = " and ".join(
@@ -708,12 +865,14 @@ def _audio_stream(
                     f"FFprobe could not determine the {missing} of audio stream {index}. The stream cannot be "
                     "decoded reliably; the file may be damaged or cut off inside its header."
                 ),
+                # The first audio stream is the one every analysis uses: without these it cannot be analysed.
+                severity="error" if is_first_audio else "warning",
             )
         )
 
     bitrate, bitrate_source, bitrate_note = _bitrate(
-        path, index, codec, declared_bitrate, duration, stream_duration_is_estimate, container, streams,
-        measure=measure_bitrate and override is None and not (headers.data_extent and headers.data_extent.missing_bytes),
+        work, index, codec, declared_bitrate, duration, stream_duration_is_estimate,
+        measure=override is None and not (headers.data_extent and headers.data_extent.missing_bytes),
     )
 
     return AudioStreamInfo(
@@ -747,45 +906,79 @@ def _close(a: int, b: int, tolerance: float = BITRATE_TOLERANCE) -> bool:
     return abs(a - b) <= tolerance * b
 
 
+def _duration_disagrees(work: _Work, index: int, packets: PacketMeasurement, declared: float | None) -> bool:
+    """Report when the packets present do not cover the declared duration. True when they do not."""
+    if declared is None or declared <= 0:
+        return False
+    ratio = SPAN_TOLERANCE_RATIO if packets.from_timestamps else SUMMED_SPAN_TOLERANCE_RATIO
+    if abs(packets.seconds - declared) <= max(SPAN_TOLERANCE_SECONDS, ratio * declared):
+        return False
+    if packets.seconds < declared:
+        reading = "The file may be truncated, or its header may be wrong."
+    else:
+        reading = "The header or the packet timestamps may be wrong."
+    work.issues.append(
+        Issue(
+            code="declared_duration_mismatch",
+            message=(
+                f"The header declares a duration of {declared:.3f} s for audio stream {index}, but the audio "
+                f"packets present cover {packets.seconds:.3f} s. {reading} A deep decode check measures the "
+                "decoded length."
+            ),
+        )
+    )
+    return True
+
+
 def _bitrate(
-    path: Path,
+    work: _Work,
     index: int,
     codec: str | None,
     declared: int | None,
     duration: float | None,
     duration_is_estimate: bool,
-    container: ContainerInfo,
-    streams: list[dict[str, Any]],
     *,
     measure: bool,
 ) -> tuple[int | None, str, str | None]:
     """Choose the bitrate to show for one audio stream: (value, source, note).
 
     A declared stream bitrate is only shown as *the* bitrate when it is exact by
-    definition (PCM) or agrees with the file; otherwise the average is measured from
-    packet sizes. The whole-file bitrate stands in only when this stream is the whole file.
+    definition (PCM, DSD) or agrees with the file; otherwise the average is measured from
+    the packets present: their sizes over the time they cover, never over a declared
+    duration. The whole-file bitrate stands in only when this stream is the whole file.
     """
-    overall = container.overall_bitrate_bps
-    only_stream = len(streams) == 1
-    fixed_rate = bool(codec) and (codec or "").startswith("pcm_")
-    if declared and (fixed_rate or (overall and _close(declared, overall))):
+    overall = work.container.overall_bitrate_bps
+    only_stream = len(work.streams) == 1
+    if declared and _is_fixed_rate(codec):
+        return declared, "stream", None
+    if declared and overall and _close(declared, overall):
         note = (
             "FFprobe's figure for a file that declares neither a length nor an average bitrate; like the "
             "duration, it is an estimate."
-            if duration_is_estimate and not fixed_rate
+            if duration_is_estimate
             else None
         )
         return declared, "stream", note
     if declared is None and only_stream and overall:
-        return overall, "container", "Whole-file bitrate (includes container and tag overhead); this is the file's only stream."
+        return (
+            overall,
+            "container",
+            "FFprobe's whole-file bitrate: the file size divided by the container duration. It includes "
+            "container and tag overhead; this is the file's only stream.",
+        )
 
-    measured = None
-    if measure and not duration_is_estimate:
-        measured = measure_stream_bitrate(path, index, duration)
-    if measured is not None:
+    packets = work.packets(index) if measure and not duration_is_estimate else None
+    if packets is not None and packets.bitrate_bps > 0:
+        disagrees = _duration_disagrees(work, index, packets, duration)
+        measured = packets.bitrate_bps
         if declared and _close(declared, measured, BITRATE_CONFIRM_TOLERANCE):
             return declared, "stream", None
-        note = "Measured average: the total size of this stream's packets divided by its duration."
+        note = "Measured average: the total size of this stream's packets divided by the time they cover"
+        note += (
+            f" ({packets.seconds:.3f} s of audio is present; the header declares {duration:.3f} s)."
+            if disagrees and duration is not None
+            else "."
+        )
         if declared:
             note += (
                 f" The stream header declares {declared} bps, which is a nominal or declared figure and "
@@ -805,8 +998,14 @@ def _bitrate(
 LIMITATIONS = [
     "Bitrate mode (constant/variable) is not reported by FFprobe and is not inferred.",
     "Container duration can be an estimate for some formats (e.g. MP3 without a Xing/VBRI header, raw ADTS AAC). "
-    "When FFprobe says so, the result is flagged (duration_is_estimate); run a deep decode check to measure "
-    "the decoded length.",
+    "When FFprobe derived it from the bitrate, the result is flagged (duration_is_estimate); run a deep decode "
+    "check to measure the decoded length. The flag is not set where the value is exact: uncompressed PCM in "
+    "WAVE/Wave64 (counted from the header) and other constant-rate audio whose packets cover the same time.",
+    "A measured bitrate is the size of the packets present divided by the time they cover. The declared "
+    "duration is compared with that time only when the bitrate has to be measured (warning "
+    "'declared_duration_mismatch'); a file whose declared bitrate matches its size is not scanned.",
+    "Lossless or lossy is not stated for codecs that have both modes under one name (DTS, Bonk, RKA, and "
+    "WavPack outside a .wv file, where the block header cannot be read).",
     "Truncation is detected from the header only where the header declares the audio data size: RIFF/WAVE, "
     "RF64/BW64, Wave64 and AIFF/AIFF-C (error 'truncated_data'). A WAVE file whose header leaves the size open "
     "(streamed) cannot be checked. Ogg has no length field: a missing end-of-stream page is reported as a "
@@ -870,8 +1069,9 @@ def probe_file(
             "FFprobe content detection (-show_format -show_streams, JSON output); extension compared, never "
             "trusted. Audio Workbench also reads the container header itself to compare the declared audio "
             "data size with the bytes present (WAVE, RF64, Wave64, AIFF), to read the WAVE fmt chunk, and to "
-            "check the last Ogg page. Where a declared stream bitrate does not match the file, the average is "
-            "measured from packet sizes (demux only, no decoding)."
+            "check the last Ogg page and the WavPack mode flag. Where a declared stream bitrate does not match "
+            "the file, the average is measured from the sizes and times of the packets present (demux only, "
+            "no decoding)."
         ),
         parameters={"sha256": compute_hash, "measure_bitrate": measure_bitrate},
         results=report,

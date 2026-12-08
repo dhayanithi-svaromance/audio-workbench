@@ -108,10 +108,11 @@ class AudioStreamInfo(_Model):
     bitrate_source: Literal["stream", "container", "measured", "unavailable"] = Field(
         default="unavailable",
         description=(
-            "'stream': declared by the stream header and consistent with the file (exact for PCM, otherwise "
-            "within 5 % of the whole-file or measured bitrate, or uncheckable; see bitrate_note). 'container': whole-file "
-            "bitrate of a file whose only stream is this one (includes header overhead). 'measured': total "
-            "size of this stream's packets divided by its duration."
+            "'stream': declared by the stream header and consistent with the file (exact for PCM and DSD, "
+            "otherwise within 5 % of the whole-file or measured bitrate, or uncheckable; see bitrate_note). "
+            "'container': FFprobe's whole-file bitrate (file size over container duration) of a file whose only "
+            "stream is this one; it includes header overhead. 'measured': total size of this stream's packets "
+            "divided by the time those packets cover, never by a declared duration."
         ),
     )
     duration_seconds: float | None = None
@@ -148,7 +149,11 @@ class AudioStreamInfo(_Model):
         ),
     )
     duration_is_estimate: bool = Field(
-        default=False, description="True when FFprobe estimated this duration from the bitrate."
+        default=False,
+        description=(
+            "True when FFprobe derived this duration from the bitrate and the value could not be confirmed. "
+            "False for constant-rate audio (PCM, DSD) whose packets cover exactly that time."
+        ),
     )
 
 
@@ -172,8 +177,10 @@ class ContainerInfo(_Model):
     duration_is_estimate: bool = Field(
         default=False,
         description=(
-            "True when FFprobe estimated the duration from the bitrate because the file does not declare one "
-            "(e.g. raw ADTS AAC, MP3 without a Xing/VBRI header). Treat duration_seconds as approximate."
+            "True when FFprobe derived the duration from the bitrate and the file size instead of a stored "
+            "length (e.g. raw ADTS AAC, MP3 without a Xing/VBRI header) and it could not be confirmed. Treat "
+            "duration_seconds as approximate. False where the value is exact: PCM in WAVE/Wave64 counted from "
+            "the header, or constant-rate audio whose packets cover exactly that time."
         ),
     )
 

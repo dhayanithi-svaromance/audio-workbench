@@ -10,15 +10,22 @@ import pytest
 from audio_workbench.hashing import sha256_file
 from audio_workbench.media import safe_input_args
 from audio_workbench.probe import (
+    COMPANDED_PCM_CODECS,
+    DUAL_MODE_CODECS,
     FORMAT_EXTENSIONS,
     LIMITATIONS,
+    LOSSLESS_CODECS,
+    LOSSY_CODECS,
+    PacketMeasurement,
     ProbeError,
     _bit_depth,
+    _measure_packets,
     build_technical_report,
     check_extension,
     classify_compression,
     file_extension,
     measure_stream_bitrate,
+    measure_stream_packets,
     parse_tag_duration,
     probe_file,
     sanitize_text,
@@ -161,9 +168,62 @@ def test_more_lossless_codecs_are_recognised():
     assert classify_compression("ralf") == "lossless"
 
 
+def ffmpeg_codec_flags() -> dict[str, tuple[bool, bool]]:
+    """{codec name: (lossy, lossless)} for every audio codec the installed FFmpeg knows."""
+    out = subprocess.run([FFMPEG, "-hide_banner", "-codecs"], capture_output=True, text=True, check=True).stdout
+    flags: dict[str, tuple[bool, bool]] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        # " DEAILS name  description": column 3 is the media type, 5 lossy, 6 lossless.
+        if len(parts) >= 2 and len(parts[0]) == 6 and parts[0][2] == "A" and set(parts[0]) <= set("DEAVSTIL."):
+            flags[parts[1]] = (parts[0][4] == "L", parts[0][5] == "S")
+    return flags
+
+
+def test_codec_tables_do_not_contradict_ffmpeg():
+    flags = ffmpeg_codec_flags()
+    assert len(flags) > 100 and flags["flac"] == (False, True) and flags["mp3"] == (True, False)  # parsed correctly
+    # DSD is uncompressed 1-bit audio. FFmpeg marks it lossy because it can only hand it on
+    # after converting it to PCM; the stored data loses nothing.
+    stored_losslessly_despite_the_flag = {name for name in flags if name.startswith("dsd_")}
+    wrong = []
+    for name, (lossy, lossless) in sorted(flags.items()):
+        ours = classify_compression(name)
+        if lossy and lossless:
+            if ours != "unknown":  # one name, both modes: neither may be stated from the name alone
+                wrong.append(f"{name}: FFmpeg lists both modes, table says {ours}")
+        elif lossy and ours == "lossless" and name not in stored_losslessly_despite_the_flag:
+            wrong.append(f"{name}: FFmpeg says lossy, table says lossless")
+        elif lossless and ours == "lossy":
+            wrong.append(f"{name}: FFmpeg says lossless, table says lossy")
+    assert not wrong, wrong
+    # Every FFmpeg codec with both flags is treated as dual-mode, and the tables do not overlap.
+    assert {n for n, (lossy, lossless) in flags.items() if lossy and lossless} <= DUAL_MODE_CODECS
+    assert not (LOSSY_CODECS & LOSSLESS_CODECS) and not ((LOSSY_CODECS | LOSSLESS_CODECS) & DUAL_MODE_CODECS)
+    # Table entries are codec names. Names of this FFmpeg's decoders that are not codec names
+    # (mp3float, on2avc, ...) could never match what FFprobe prints.
+    decoders = subprocess.run([FFMPEG, "-hide_banner", "-decoders"], capture_output=True, text=True, check=True).stdout
+    decoder_only = {line.split()[1] for line in decoders.splitlines() if len(line.split()) >= 2} - set(flags)
+    assert not ((LOSSY_CODECS | LOSSLESS_CODECS | set(COMPANDED_PCM_CODECS)) & decoder_only)
+
+
+def test_codecs_ffmpeg_marks_one_way_are_classified_that_way():
+    assert classify_compression("atrac3al") == "lossless" and classify_compression("atrac3pal") == "lossless"
+    assert classify_compression("atrac3") == "lossy" and classify_compression("avc") == "lossy"
+    assert "mp3float" not in LOSSY_CODECS and "on2avc" not in LOSSY_CODECS
+
+
+@pytest.mark.parametrize("codec", ["dts", "bonk", "rka", "wavpack"])
+def test_codecs_with_a_lossless_and_a_lossy_mode_are_unknown_from_the_name_alone(codec):
+    assert classify_compression(codec) == "unknown"
+    depth, kind, note = _bit_depth({"codec_name": codec, "bits_per_raw_sample": "16", "sample_fmt": "s16p"}, "unknown")
+    assert depth is None and kind is None
+    assert "lossless and a lossy mode" in note and "no stored bit depth" in note
+
+
 def test_bit_depth_is_only_stated_for_lossless_codecs():
     # A codec whose compression is unknown: the raw FFprobe figure goes into the note, not the field.
-    depth, kind, note = _bit_depth({"codec_name": "dts", "bits_per_raw_sample": "24", "sample_fmt": "fltp"}, "unknown")
+    depth, kind, note = _bit_depth({"codec_name": "brand_new", "bits_per_raw_sample": "24", "sample_fmt": "fltp"}, "unknown")
     assert depth is None and kind is None and "24 bits per sample" in note
     # A lossy codec that sets bits_per_raw_sample (DFPWM is 1-bit, FFprobe says 8) gets nothing.
     depth, kind, note = _bit_depth({"codec_name": "dfpwm", "bits_per_raw_sample": "8", "sample_fmt": "u8"}, "lossy")
@@ -418,6 +478,24 @@ def test_wavpack_float_is_float_not_integer(tmp_path, media):
     assert (s.stored_bit_depth, s.stored_sample_type) == (16, "integer")
 
 
+def test_wavpack_hybrid_mode_is_lossy_and_wavpack_elsewhere_is_not_called_lossless(tmp_path, media):
+    lossless = tmp_path / "int.wv"
+    ffmpeg("-i", str(media["mono_s16"]), "-c:a", "wavpack", str(lossless))
+    data = bytearray(lossless.read_bytes())
+    assert data[:4] == b"wvpk" and not data[24] & 0x08  # FFmpeg's encoder writes the lossless mode
+    data[24] |= 0x08  # the hybrid-mode flag of the first block
+    hybrid = tmp_path / "hybrid.wv"
+    hybrid.write_bytes(data)
+    s = probe_file(hybrid).analysis.results.audio_streams[0]
+    assert s.codec_name == "wavpack" and s.compression == "lossy"
+    assert s.stored_bit_depth is None and "hybrid mode" in s.bit_depth_note and ".wvc" in s.bit_depth_note
+    # In another container the block header is not read, so the mode is not known.
+    mka = tmp_path / "wv.mka"
+    ffmpeg("-i", str(media["mono_s16"]), "-c:a", "wavpack", str(mka))
+    s = probe_file(mka).analysis.results.audio_streams[0]
+    assert s.codec_name == "wavpack" and s.compression == "unknown" and s.stored_bit_depth is None
+
+
 @pytest.mark.parametrize("codec", ["pcm_mulaw", "pcm_alaw"])
 def test_g711_file_is_lossy_with_no_linear_bit_depth(tmp_path, media, codec):
     path = tmp_path / f"{codec}.wav"
@@ -436,7 +514,8 @@ def test_unknown_sample_rate_and_channels_are_null_not_zero(tmp_path, media):
     s = env.analysis.results.audio_streams[0]
     assert s.sample_rate_hz is None and s.channels is None
     assert env.source.sample_rate_hz is None and env.source.channels is None
-    assert "stream_parameters_unavailable" in codes(env)
+    # A first audio stream without these cannot be analysed at all: an error, not a remark.
+    assert [e.code for e in env.analysis.errors] == ["stream_parameters_unavailable"]
     assert '"sample_rate_hz": 0' not in json.dumps(env.model_dump(mode="json"))
 
 
@@ -448,7 +527,15 @@ def test_zero_rate_from_ffprobe_json_becomes_null(media):
     report, issues = build_technical_report(media["flac"], data)
     s = report.audio_streams[0]
     assert s.sample_rate_hz is None and s.channels is None and report.container.overall_bitrate_bps is None
-    assert "sample rate and channel count" in next(i.message for i in issues if i.code == "stream_parameters_unavailable")
+    issue = next(i for i in issues if i.code == "stream_parameters_unavailable")
+    assert "sample rate and channel count" in issue.message and issue.severity == "error"
+    # The same on a further audio stream leaves the first one usable: a warning.
+    data["streams"] = [
+        {"index": 0, "codec_type": "audio", "codec_name": "flac", "sample_rate": "44100", "channels": 2},
+        {"index": 1, "codec_type": "audio", "codec_name": "flac", "sample_rate": "0", "channels": 0},
+    ]
+    _, issues = build_technical_report(media["flac"], data, measure_bitrate=False)
+    assert [i.severity for i in issues if i.code == "stream_parameters_unavailable"] == ["warning"]
 
 
 # --------------------------------------------------------------------------- #
@@ -483,13 +570,16 @@ def rates(tmp_path_factory):
     return files
 
 
-def packet_average(path, index, duration) -> float:
-    """Independent reference: sum of the stream's packet sizes over its duration."""
+def packet_average(path, index) -> float:
+    """Independent reference: the stream's packet sizes over the time from the first packet to the end of the last."""
     out = subprocess.run(
-        [shutil.which("ffprobe"), "-v", "error", "-select_streams", str(index), "-show_entries", "packet=size", "-of",
-         "csv=p=0", f"file:{path}"], capture_output=True, text=True, check=True,
+        [shutil.which("ffprobe"), "-v", "error", "-select_streams", str(index), "-show_entries",
+         "packet=pts_time,duration_time,size", "-of", "json", f"file:{path}"], capture_output=True, text=True, check=True,
     ).stdout
-    return sum(int(x.split(",")[0]) for x in out.split()) * 8 / duration
+    packets = json.loads(out)["packets"]
+    start = min(float(p["pts_time"]) for p in packets)
+    end = max(float(p["pts_time"]) + float(p["duration_time"]) for p in packets)
+    return sum(int(p["size"]) for p in packets) * 8 / (end - start)
 
 
 def test_vorbis_nominal_bitrate_is_not_shown_as_the_bitrate(rates):
@@ -498,7 +588,7 @@ def test_vorbis_nominal_bitrate_is_not_shown_as_the_bitrate(rates):
     overall = env.analysis.results.container.overall_bitrate_bps
     assert s.nominal_bitrate_bps == 112000  # what the Vorbis header declares for -q:a 3
     assert s.bitrate_source == "measured"
-    assert s.bitrate_bps == pytest.approx(packet_average(rates["vorbis"], s.index, s.duration_seconds), abs=1)  # whole bits per second
+    assert s.bitrate_bps == pytest.approx(packet_average(rates["vorbis"], s.index), abs=1)  # whole bits per second
     assert s.bitrate_bps <= overall < s.nominal_bitrate_bps  # an average cannot exceed the whole file
     assert "112000 bps" in s.bitrate_note and "nominal" in s.bitrate_note
 
@@ -551,10 +641,99 @@ def test_measurement_can_be_switched_off_and_then_nothing_is_invented(rates):
 
 
 def test_measure_stream_bitrate_refuses_to_guess(rates, media):
-    assert measure_stream_bitrate(rates["plain"], 0, None) is None
-    assert measure_stream_bitrate(rates["plain"], 0, 0.0) is None
-    assert measure_stream_bitrate(rates["plain"], 7, 10.0) is None  # no such stream: no packets
-    assert measure_stream_bitrate(media["garbage"], 0, 10.0) is None
+    assert measure_stream_bitrate(rates["plain"], 7) is None  # no such stream: no packets
+    assert measure_stream_bitrate(media["garbage"], 0) is None
+    assert measure_stream_packets(media["empty"], 0) is None
+    measured = measure_stream_packets(rates["plain"], 0)
+    assert measured.from_timestamps and measured.packets > 10
+    assert measured.seconds == pytest.approx(10.0, abs=0.01)  # the time the packets cover, not a header value
+    assert measure_stream_bitrate(rates["plain"], 0) == measured.bitrate_bps > 0
+
+
+def test_packet_measurement_uses_only_times_it_can_trust():
+    # Start times and durations: the span from the first packet to the end of the last.
+    assert _measure_packets([(0.0, 0.5, 100), (0.5, 0.5, 100), (1.0, 0.5, 100)]) == PacketMeasurement(3, 300, 1.5, True)
+    # The last packet has no duration (ALAC in CAF, NUT): measured up to where it starts, without its bytes.
+    assert _measure_packets([(0.0, None, 100), (0.5, None, 100), (1.0, None, 60)]) == PacketMeasurement(3, 200, 1.0, True)
+    # Every packet carries the same start time (RealAudio): the durations are added up instead.
+    assert _measure_packets([(0.0, 0.02, 20)] * 100) == PacketMeasurement(100, 2000, pytest.approx(2.0), False)
+    # A start time before zero (encoder priming) is part of the span.
+    assert _measure_packets([(-0.02, 0.02, 10), (0.0, 0.02, 10)]).seconds == pytest.approx(0.04)
+    # Nothing usable: no number at all, and never a bitrate of 0.
+    for rows in ([], [(None, None, 100)], [(0.0, None, 100)], [(0.0, 0.0, 100)], [(None, 0.5, 0)], [(0.0, 0.5, 0)]):
+        assert _measure_packets(rows) is None
+
+
+@pytest.fixture(scope="module")
+def cut(tmp_path_factory, rates):
+    """Files whose header declares more audio, or another length, than the packets present."""
+    d = tmp_path_factory.mktemp("cut")
+    files = {}
+    mp3 = d / "cbr.mp3"  # constant 128 kb/s with a Xing/Info header that declares the length
+    ffmpeg("-i", str(rates["src"]), "-ac", "1", "-c:a", "libmp3lame", "-b:a", "128k", str(mp3))
+    data = mp3.read_bytes()
+    files["mp3"] = mp3
+    files["half_mp3"] = d / "half.mp3"
+    files["half_mp3"].write_bytes(data[: len(data) // 2])
+    # The same intact audio with a frame count in the Xing/Info header that is far too large.
+    tag = max(data.find(b"Info", 0, 2000), data.find(b"Xing", 0, 2000))
+    assert tag > 0 and struct.unpack(">I", data[tag + 4 : tag + 8])[0] & 1  # the "frames" field is present
+    frames = struct.unpack(">I", data[tag + 8 : tag + 12])[0]
+    files["bogus_mp3"] = d / "bogus.mp3"
+    files["bogus_mp3"].write_bytes(data[: tag + 8] + struct.pack(">I", frames * 1000) + data[tag + 12 :])
+    art = rates["art"].with_suffix(".flac").read_bytes()
+    audio_bytes = rates["plain"].stat().st_size  # the cover comes first; cut away half of the audio after it
+    files["half_flac"] = d / "half_art.flac"
+    files["half_flac"].write_bytes(art[: len(art) - audio_bytes // 2])
+    return files
+
+
+def mismatch(env):
+    return [w.message for w in env.analysis.warnings if w.code == "declared_duration_mismatch"]
+
+
+def test_half_of_a_constant_bitrate_mp3_still_has_its_real_bitrate(cut):
+    whole = probe_file(cut["mp3"])
+    assert (whole.analysis.results.audio_streams[0].bitrate_bps, mismatch(whole)) == (128000, [])
+    env = probe_file(cut["half_mp3"])
+    s = env.analysis.results.audio_streams[0]
+    # Every frame present is 128 kb/s. Dividing the bytes left by the declared 10 s gave 64 kb/s "measured".
+    assert (s.bitrate_bps, s.bitrate_source, s.bitrate_note) == (128000, "stream", None)
+    assert s.duration_seconds == pytest.approx(10.0, abs=0.1)  # still what the header declares
+    (message,) = mismatch(env)
+    assert f"{s.duration_seconds:.3f} s" in message and "may be truncated" in message
+    present = float(message.split("packets present cover ")[1].split(" s")[0])
+    assert present == pytest.approx(5.0, abs=0.1)
+
+
+def test_wrong_frame_count_in_the_mp3_header_does_not_turn_into_a_bitrate_of_zero(cut):
+    env = probe_file(cut["bogus_mp3"])
+    s = env.analysis.results.audio_streams[0]
+    assert s.duration_seconds > 10_000  # the header's claim, reported as declared
+    assert (s.bitrate_bps, s.bitrate_source) == (128000, "stream")  # was: 0 bps "measured"
+    (message,) = mismatch(env)
+    assert "packets present cover 10.0" in message
+
+
+def test_half_of_a_flac_with_cover_art_is_measured_over_the_audio_present(cut, rates):
+    intact = probe_file(rates["art"].with_suffix(".flac"))
+    whole = intact.analysis.results.audio_streams[0]
+    assert whole.bitrate_source == "measured" and mismatch(intact) == []
+    env = probe_file(cut["half_flac"])
+    s = env.analysis.results.audio_streams[0]
+    assert s.bitrate_source == "measured"
+    assert s.bitrate_bps == pytest.approx(whole.bitrate_bps, rel=0.05)  # was: about half of it
+    assert "of audio is present; the header declares 10.000 s" in s.bitrate_note
+    (message,) = mismatch(env)
+    assert "10.000 s" in message and "may be truncated" in message
+
+
+def test_intact_files_have_no_duration_mismatch(rates, media):
+    for path in [*rates.values(), rates["alac"].with_suffix(".caf"), rates["art"].with_suffix(".mp3"),
+                 rates["art"].with_suffix(".flac"), media["mp3"], media["flac"]]:
+        env = probe_file(path)
+        assert mismatch(env) == [], path.name
+        assert env.analysis.results.audio_streams[0].bitrate_bps != 0
 
 
 # --------------------------------------------------------------------------- #
@@ -600,11 +779,120 @@ def test_duration_estimated_from_bitrate_is_flagged(rates, media):
     assert rep.audio_streams[0].duration_is_estimate is True
     warning = next(w for w in env.analysis.warnings if w.code == "duration_estimated")
     assert "estimate" in warning.message and f"{rep.container.duration_seconds:.3f} s" in warning.message
+    assert "from the bitrate" in warning.message and "does not declare" not in warning.message
     assert "estimate" in rep.audio_streams[0].bitrate_note
     for key in ("mp3", "flac", "mono_s16"):  # MP3 with a Xing header, FLAC and WAV declare their length
         rep = probe_file(media[key]).analysis.results
         assert rep.container.duration_is_estimate is False and rep.audio_streams[0].duration_is_estimate is False
         assert "duration_estimated" not in codes(probe_file(media[key]))
+
+
+def estimate_flags(env):
+    rep = env.analysis.results
+    return rep.container.duration_is_estimate, rep.audio_streams[0].duration_is_estimate, "duration_estimated" in codes(env)
+
+
+def test_intact_wave64_duration_is_counted_from_the_header_not_estimated(pcm):
+    # FFprobe ignores the Wave64 data size and says "Estimating duration from bitrate" for every such file.
+    env = probe_file(pcm["w64"])
+    assert estimate_flags(env) == (False, False, False)
+    s = env.analysis.results.audio_streams[0]
+    assert s.duration_seconds == 3.0 and s.duration_source == "header"
+    assert env.analysis.results.container.duration_seconds == 3.0
+    assert env.analysis.results.data_size_check.missing_bytes == 0
+
+
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("pcm.caf", ("-c:a", "pcm_s16be")),
+        ("pcm24.caf", ("-c:a", "pcm_s24le")),
+        ("pcm.sox", ("-c:a", "pcm_s32le")),
+        ("pcm.sf", ("-c:a", "pcm_s16le", "-f", "ircam")),
+        ("mulaw.au", ("-c:a", "pcm_mulaw", "-ar", "8000")),
+    ],
+)
+def test_intact_constant_rate_audio_is_not_called_an_estimate(tmp_path, media, name, args):
+    path = tmp_path / name
+    ffmpeg("-i", str(media["mono_s16"]), *args, str(path))
+    env = probe_file(path)
+    s = env.analysis.results.audio_streams[0]
+    # Whatever FFprobe said about estimating, the packets cover exactly this time: it is exact.
+    assert estimate_flags(env) == (False, False, False)
+    assert s.duration_seconds == pytest.approx(2.0, abs=1e-6) and s.bitrate_note is None
+    # Without the packet scan nothing is asserted that was not checked.
+    unchecked = probe_file(path, measure_bitrate=False)
+    raw = subprocess.run([shutil.which("ffprobe"), "-v", "warning", f"file:{path}"], capture_output=True, text=True).stderr
+    assert estimate_flags(unchecked)[0] is ("Estimating duration from bitrate" in raw)
+
+
+def test_constant_rate_audio_with_other_data_between_the_samples_stays_an_estimate(tmp_path, media):
+    voc = tmp_path / "blocks.voc"  # Creative Voice: block headers between the samples
+    ffmpeg("-i", str(media["mono_s16"]), "-c:a", "pcm_s16le", str(voc))
+    env = probe_file(voc)
+    rep = env.analysis.results
+    if rep.container.duration_seconds == pytest.approx(2.0, abs=0.002):
+        pytest.skip("this FFmpeg build reports the exact duration for VOC")
+    assert estimate_flags(env) == (True, True, True)
+    message = next(w.message for w in env.analysis.warnings if w.code == "duration_estimated")
+    assert "The audio packets present cover 2.000 s." in message and "does not declare" not in message
+    assert rep.audio_streams[0].bitrate_note is None  # the PCM bitrate itself is exact
+
+
+def test_streamed_and_cut_wav_durations_come_from_the_frames_present(tmp_path, media):
+    piped = tmp_path / "piped.wav"
+    with open(piped, "wb") as out:
+        subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-i", str(media["mono_s16"]), "-f", "wav", "-"],
+                       stdout=out, check=True)
+    env = probe_file(piped)
+    assert estimate_flags(env) == (False, False, False)
+    assert env.analysis.results.audio_streams[0].duration_seconds == 2.0
+    assert env.analysis.results.audio_streams[0].duration_source == "header"
+
+    cut = tmp_path / "cut.wav"
+    data = media["mono_s16"].read_bytes()
+    cut.write_bytes(data[: data.index(b"data") + 8 + 44100 * 2])  # exactly 1 s of 2 s left
+    env = probe_file(cut)
+    assert estimate_flags(env) == (False, False, False)  # the shortfall is the error, not a vague estimate
+    assert env.analysis.results.container.duration_seconds == 1.0
+    assert [e.code for e in env.analysis.errors] == ["truncated_data"]
+
+
+def test_corrected_decoder_and_estimate_do_not_contradict_each_other(tmp_path):
+    samples = (np.arange(4800 * 2, dtype=np.int64).reshape(4800, 2) << 8).astype("<i4")
+    whole = ext_wav(tmp_path / "ext24in32.wav", 32, 24, samples)
+    cut = tmp_path / "ext24in32_cut.wav"
+    cut.write_bytes(whole.read_bytes()[:-4000])
+    env = probe_file(cut)
+    # "Duration ... computed from the header" and "FFprobe estimated the duration" used to appear together.
+    assert {"decoder_corrected", "truncated_data"} <= codes(env)
+    assert estimate_flags(env) == (False, False, False)
+    s = env.analysis.results.audio_streams[0]
+    assert s.duration_source == "header" and s.duration_seconds == pytest.approx((4800 - 500) / 48000)
+    assert env.analysis.results.container.duration_seconds == s.duration_seconds
+
+
+def dsf(samples_per_channel: int, channels: int = 2, rate: int = 2822400) -> bytes:
+    """A hand-written DSD Stream File (1-bit samples in 4096-byte blocks per channel)."""
+    block = 4096
+    blocks = -(-samples_per_channel // 8 // block)
+    data = bytes([0x69]) * (blocks * block * channels)
+    fmt = b"fmt " + struct.pack("<QIIIIIIQII", 52, 1, 0, 2, channels, rate, 1, samples_per_channel, block, 0)
+    body = fmt + b"data" + struct.pack("<Q", len(data) + 12) + data
+    return b"DSD " + struct.pack("<QQQ", 28, 28 + len(body), 0) + body
+
+
+def test_dsd_bitrate_is_exact_and_is_not_called_an_estimate(tmp_path):
+    path = tmp_path / "x.dsf"
+    path.write_bytes(dsf(samples_per_channel=282240))  # 0.1 s; the last block is padded
+    env = probe_file(path)
+    s = env.analysis.results.audio_streams[0]
+    assert s.codec_name.startswith("dsd_") and s.compression == "lossless" and s.stored_bit_depth == 1
+    assert (s.bitrate_bps, s.bitrate_source) == (2 * 2822400, "stream")
+    assert s.bitrate_note is None  # was: "like the duration, it is an estimate"
+    if "duration_estimated" in codes(env):  # FFprobe counts the padding of the last block as audio
+        message = next(w.message for w in env.analysis.warnings if w.code == "duration_estimated")
+        assert "The audio packets present cover 0.100 s." in message
 
 
 # --------------------------------------------------------------------------- #
@@ -620,6 +908,7 @@ def test_duration_estimated_from_bitrate_is_flagged(rates, media):
         ("a.qt", "mov,mp4,m4a,3gp,3g2,mj2"), ("a.3gpp", "mov,mp4,m4a,3gp,3g2,mj2"),
         ("a.weba", "matroska,webm"), ("a.mk3d", "matroska,webm"), ("a.ogx", "ogg"), ("a.amb", "wav"),
         ("a.afc", "aiff"), ("a.dtshd", "dts"), ("a.dtshd", "dtshd"), ("A.MP2", "mp3"), ("a.thd", "truehd"),
+        ("a.awb", "amr"), ("a.amr", "amr"), ("a.3ga", "mov,mp4,m4a,3gp,3g2,mj2"),
     ],
 )
 def test_legitimate_extensions_match(name, format_name):
