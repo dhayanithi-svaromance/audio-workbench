@@ -80,12 +80,32 @@ ALLOWED_DEMUXERS = frozenset(
 
 ALLOWED_PROTOCOLS = "file"
 
-# What FFmpeg/FFprobe print when the detected demuxer is not on the allow-list.
-_REFUSED_FORMAT_MARKER = "Format not on whitelist"
-REFUSED_FORMAT_MESSAGE = (
-    "Refused: this is a playlist, script, image sequence or another container type that Audio Workbench "
-    "does not open, because it is not a single self-contained media file. Nothing it refers to was read."
+# What FFmpeg/FFprobe log when the detected demuxer is not on the allow-list:
+#   "[hls @ 0x55d0c0de] [error] Format not on whitelist 'aac,ac3,...'"
+# The name in the first brackets is the demuxer FFmpeg detected. Only a log line counts:
+# the same words inside a file name (which FFmpeg also prints) are not a refusal.
+_REFUSED_FORMAT_LINE = re.compile(
+    r"^\[(?P<name>[A-Za-z0-9_,.+-]+)(?: @ 0x[0-9a-fA-F]+)?\] (?:\[[a-z]+\] )?Format not on whitelist '",
+    re.MULTILINE,
 )
+_REFUSAL_REASON = (
+    "a type Audio Workbench does not open. Only single, self-contained media files are opened; playlists, "
+    "scripts, image sequences and similar types are refused. No other file was opened."
+)
+REFUSED_FORMAT_MESSAGE = "Refused: FFprobe identified this file as " + _REFUSAL_REASON
+
+
+def refused_format_message(detected: str | None = None) -> str:
+    """Plain-language, path-free refusal text, naming the demuxer FFmpeg detected when it is known.
+
+    The text only states what was determined: which type FFmpeg detected (often a guess from
+    the file name or the first bytes) and that it is not opened. It does not claim to know
+    what the file "really" is.
+    """
+    if not detected:
+        return REFUSED_FORMAT_MESSAGE
+    return f"Refused: FFprobe identified this file as '{detected}', " + _REFUSAL_REASON
+
 
 _POINTER = re.compile(r" @ 0x[0-9a-fA-F]+")
 
@@ -152,16 +172,43 @@ def safe_input_args(path: Path) -> list[str]:
     ]
 
 
+def refused_format_name(tool_output: str) -> str | None:
+    """Name of the refused demuxer in FFmpeg/FFprobe log output, or ``None`` when nothing was refused.
+
+    Pass output from which the input path has already been removed (:func:`scrub_paths`)
+    whenever the path is not trusted: a file name may contain line breaks.
+    """
+    match = _REFUSED_FORMAT_LINE.search(tool_output)
+    return match["name"] if match else None
+
+
 def is_refused_format(tool_output: str) -> bool:
     """True when FFmpeg/FFprobe rejected the input because its demuxer is not allowed."""
-    return _REFUSED_FORMAT_MARKER in tool_output
+    return refused_format_name(tool_output) is not None
 
 
 def clean_tool_message(message: str) -> str:
     """Make an FFmpeg/FFprobe log line stable and short: no pointer values, no allow-list dump."""
-    if is_refused_format(message):
-        return REFUSED_FORMAT_MESSAGE
+    refused = refused_format_name(message)
+    if refused is not None:
+        return refused_format_message(refused)
     return _POINTER.sub("", message)
+
+
+# av_log() replaces these bytes with "?" before printing (libavutil/log.c, sanitize()).
+_FFMPEG_LOG_MASKED = {code: "?" for code in (*range(0x01, 0x08), *range(0x0E, 0x20))}
+_SURROGATE = re.compile("[\ud800-\udfff]")
+_PLACEHOLDER = "\x00awb-input\x00"  # NUL cannot occur in a path or in the label
+
+
+def _spellings(text: str) -> list[str]:
+    """``text`` as it can appear in tool output: as it is, as av_log prints it, and after a
+    lossy decode (undecodable bytes turned into U+FFFD). Longest first, without duplicates."""
+    seen: dict[str, None] = {text: None}
+    for variant in (text.translate(_FFMPEG_LOG_MASKED), _SURROGATE.sub("\ufffd", text)):
+        seen.setdefault(variant, None)
+        seen.setdefault(_SURROGATE.sub("\ufffd", variant.translate(_FFMPEG_LOG_MASKED)), None)
+    return sorted(seen, key=len, reverse=True)
 
 
 def scrub_paths(message: str, path: Path, label: str | None = None) -> str:
@@ -169,13 +216,28 @@ def scrub_paths(message: str, path: Path, label: str | None = None) -> str:
 
     Keeps local paths out of reports and logs; ``label`` lets callers show the name the
     user knows the file by when it is stored under a different internal name.
+
+    FFmpeg does not always print a path the way it was given: control characters come out
+    as ``?``, and a caller may have decoded the output lossily. Every such spelling is
+    replaced, then the folder the file is in, and as a last resort anything that still
+    looks like a ``file:`` URL or an absolute path ending in the file's name.
     """
-    resolved = str(Path(path).resolve())
-    name = label or Path(path).name
-    return message.replace("file:" + resolved, name).replace(resolved, name)
-
-
-_SURROGATE = re.compile("[\ud800-\udfff]")
+    resolved = Path(path).resolve()
+    # A placeholder stands in for the label until every pass is done, so that a label which
+    # itself looks like a path is never rewritten.
+    message = message.replace(_PLACEHOLDER, "")
+    for spelling in _spellings(str(resolved)):
+        message = message.replace("file:" + spelling, _PLACEHOLDER).replace(spelling, _PLACEHOLDER)
+    for spelling in _spellings(resolved.name):
+        if spelling:
+            tail = re.escape(spelling)
+            message = re.sub(r"file:/[^\n]*?/" + tail, _PLACEHOLDER, message)
+            message = re.sub(r"(?<![\w.:-])/(?:[^/\n]+/)+" + tail, _PLACEHOLDER, message)
+    folder = str(resolved.parent)
+    if len(folder) > 1:  # never the bare root "/"
+        for spelling in _spellings(folder):
+            message = message.replace("file:" + spelling + os.sep, "").replace(spelling + os.sep, "")
+    return message.replace(_PLACEHOLDER, label or Path(path).name)
 
 
 def _show_surrogate(match: re.Match[str]) -> str:
