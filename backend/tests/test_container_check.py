@@ -184,3 +184,28 @@ def test_header_check_does_not_modify_the_file(tmp_path):
     before = (path.read_bytes(), os.stat(path).st_mtime_ns)
     inspect_headers(path)
     assert (path.read_bytes(), os.stat(path).st_mtime_ns) == before
+
+
+@pytest.mark.parametrize("exponent", [0x7FFE, 0x7000, 0x4400, 0x0001])
+def test_absurd_aiff_sample_rate_exponent_does_not_raise(tmp_path, exponent):
+    # 80-bit extended values go far beyond what a double holds (2.0 ** n raised OverflowError).
+    data = bytearray(aiff(DATA[:400], channels=2))
+    at = data.index(b"COMM") + 8 + 8  # chunk header, then channels (2), frames (4), sample size (2)
+    data[at : at + 2] = struct.pack(">H", exponent)
+    facts = inspect_headers(write(tmp_path, "odd.aiff", bytes(data)))
+    extent = facts.data_extent
+    assert extent is not None and extent.container == "aiff"  # the data size is still checked
+    assert extent.missing_seconds is None
+    if exponent in (0x7FFE, 0x7000, 0x4400):
+        assert extent.sample_rate_hz is None or extent.sample_rate_hz > 1e300
+
+
+def test_wavpack_mode_flag(tmp_path):
+    def block(flags: int, version: int = 0x410) -> bytes:
+        return b"wvpk" + struct.pack("<IHBBIIIII", 24, version, 0, 0, 44100, 0, 44100, flags, 0)
+
+    assert inspect_headers(write(tmp_path, "a.wv", block(0x1821))).wavpack_hybrid is False
+    assert inspect_headers(write(tmp_path, "b.wv", block(0x1821 | 0x8))).wavpack_hybrid is True
+    assert inspect_headers(write(tmp_path, "c.wv", block(0x8, version=0x300))).wavpack_hybrid is None  # unknown layout
+    assert inspect_headers(write(tmp_path, "d.wv", block(0x8)[:20])).wavpack_hybrid is None  # cut inside the header
+    assert inspect_headers(write(tmp_path, "e.wav", riff_wave(fmt_pcm(), DATA[:100]))).wavpack_hybrid is None

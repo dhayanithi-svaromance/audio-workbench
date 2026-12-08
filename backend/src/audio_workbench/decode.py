@@ -44,6 +44,9 @@ LOSSLESS_DURATION_TOLERANCE_SECONDS = 0.005
 LOSSY_DURATION_TOLERANCE_SECONDS = 0.1
 #: Lossy codecs pad and delay by whole coding frames, which last longer at low sample rates
 #: (an 8 kHz MP3 is padded by about 0.18 s). The lossy tolerance is never less than this many samples.
+# The decode passes AudioStreamInfo.decoder_override to FFmpeg (see scan.decode_applies_override).
+APPLIES_DECODER_OVERRIDE = True
+
 LOSSY_DURATION_TOLERANCE_SAMPLES = 4096
 PEAK_DECIMALS = 5
 

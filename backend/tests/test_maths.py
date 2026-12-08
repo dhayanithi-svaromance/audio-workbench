@@ -1,9 +1,11 @@
 import math
 import random
+import sys
 
 import pytest
 
 from audio_workbench.maths import (
+    MAX_EXACT_FRAMES,
     amplitude_to_dbfs,
     frames_to_seconds,
     frequency_ratio,
@@ -98,6 +100,26 @@ def test_seconds_to_frame_floors():
     assert seconds_to_frame(1.0, 44100) == 44100
     # An instant just before a frame boundary belongs to the earlier frame: no epsilon rounds it up.
     assert seconds_to_frame(math.nextafter(1.0, 0.0), 44100) == 44099
+
+
+@pytest.mark.parametrize("seconds", [1e16, 1e18, 1e300, sys.float_info.max, 2**53 / 48000])
+def test_seconds_to_frame_never_hangs_on_a_huge_position(seconds):
+    # The correction used to step one frame at a time and never finished for these.
+    # Beyond 2**53 frames a float cannot tell frames apart, so there is no index to return.
+    with pytest.raises(ValueError, match="beyond the range"):
+        seconds_to_frame(seconds, 48000)
+
+
+def test_seconds_to_frame_is_exact_right_up_to_the_limit():
+    assert MAX_EXACT_FRAMES == 2**53
+    for sr in (1, 8000, 44100, 48000, 192000):
+        rng = random.Random(sr + 2)
+        frames = [2**52 - 1, 2**52 - 2] + [rng.randrange(2**40, 2**52) for _ in range(2000)]
+        for n in frames:
+            assert seconds_to_frame(frames_to_seconds(n, sr), sr) == n
+        last = math.nextafter(MAX_EXACT_FRAMES / sr, 0.0)  # the largest position that is still answered
+        n = seconds_to_frame(last, sr)
+        assert n / sr <= last < (n + 2) / sr
 
 
 def test_time_conversion_rejects_negative():

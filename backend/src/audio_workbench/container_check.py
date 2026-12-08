@@ -6,7 +6,8 @@ left, so the report looks healthy. This module reads the few header bytes that s
 much audio the file *claims* to hold and compares that with what is present.
 
 It also reads the WAVE ``fmt`` chunk, because FFprobe does not expose the number of
-valid bits of a WAVE_FORMAT_EXTENSIBLE file and can pick the wrong decoder for it.
+valid bits of a WAVE_FORMAT_EXTENSIBLE file and can pick the wrong decoder for it, and
+the mode flag of a WavPack file, because FFprobe does not say whether it is lossless.
 
 Everything here opens the file read-only, reads a bounded number of small header
 blocks (never the audio itself) and never raises for malformed input: a header that
@@ -15,6 +16,7 @@ cannot be understood simply yields no facts.
 
 from __future__ import annotations
 
+import math
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -108,6 +110,7 @@ class HeaderFacts:
     wave_format: WaveFormat | None = None
     data_extent: DataExtent | None = None
     ogg_ends_with_eos: bool | None = None  # None: not Ogg, or the last page could not be found
+    wavpack_hybrid: bool | None = None  # None: not a WavPack (.wv) file
 
 
 def inspect_headers(path: Path) -> HeaderFacts:
@@ -124,7 +127,9 @@ def inspect_headers(path: Path) -> HeaderFacts:
                 return _aiff(fh, size, compressed_variant=magic[8:12] == b"AIFC")
             if magic[:4] == b"OggS":
                 return HeaderFacts(ogg_ends_with_eos=_ogg_last_page_has_eos(fh, size))
-    except (OSError, struct.error, ValueError):
+            if magic[:4] == b"wvpk":
+                return HeaderFacts(wavpack_hybrid=_wavpack_is_hybrid(magic + fh.read(16)))
+    except (OSError, struct.error, ValueError, ArithmeticError):
         pass
     return HeaderFacts()
 
@@ -236,7 +241,10 @@ def _extended_to_float(raw: bytes) -> float | None:
     exponent = sign_exponent & 0x7FFF
     if exponent in (0, 0x7FFF) or mantissa == 0:
         return None
-    value = mantissa * 2.0 ** (exponent - 16383 - 63)
+    try:
+        value = math.ldexp(mantissa, exponent - 16383 - 63)
+    except OverflowError:  # an exponent no sample rate can have (larger than a double holds)
+        return None
     return -value if sign_exponent & 0x8000 else value
 
 
@@ -289,6 +297,28 @@ def _aiff(fh: BinaryIO, size: int, *, compressed_variant: bool) -> HeaderFacts:
             sample_rate_hz=sample_rate if linear else None,
         )
     )
+
+
+# --------------------------------------------------------------------------- #
+# WavPack
+# --------------------------------------------------------------------------- #
+
+WAVPACK_HYBRID_FLAG = 0x8
+
+
+def _wavpack_is_hybrid(block_header: bytes) -> bool | None:
+    """Whether the first WavPack block is in hybrid mode.
+
+    WavPack has a lossless mode and a "hybrid" mode whose main file is lossy (the
+    difference to lossless lives in a separate ``.wvc`` correction file). FFprobe reports
+    both as codec ``wavpack``; bit 3 of the block flags tells them apart.
+    """
+    if len(block_header) < 32:
+        return None
+    version = struct.unpack("<H", block_header[8:10])[0]
+    if not 0x402 <= version <= 0x410:
+        return None  # not a block layout this check knows
+    return bool(struct.unpack("<I", block_header[24:28])[0] & WAVPACK_HYBRID_FLAG)
 
 
 # --------------------------------------------------------------------------- #

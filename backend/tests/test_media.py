@@ -23,6 +23,8 @@ from audio_workbench.media import (
     has_undecodable_bytes,
     is_refused_format,
     media_url,
+    refused_format_message,
+    refused_format_name,
     safe_input_args,
     scrub_paths,
 )
@@ -70,18 +72,20 @@ def lair(tmp_path, media):
     return tmp_path
 
 
-def assert_refused(path: Path) -> None:
+def assert_refused(path: Path, detected: str) -> None:
     probed = safe_probe(path)
     assert probed.returncode != 0
     assert "codec_name" not in probed.stdout and "duration" not in probed.stdout
-    assert is_refused_format(probed.stderr)
+    assert refused_format_name(probed.stderr) == detected
     decoded = safe_decode(path)
     assert decoded.returncode != 0
     assert decoded.stdout == b""  # not one sample of anything was produced
     assert is_refused_format(decoded.stderr.decode("utf-8", "replace"))
     with pytest.raises(ProbeError) as exc:
         probe_file(path)
-    assert str(exc.value) == REFUSED_FORMAT_MESSAGE
+    # The message names what FFprobe detected and nothing it did not determine.
+    assert str(exc.value) == refused_format_message(detected)
+    assert f"identified this file as '{detected}'" in str(exc.value)
     assert str(path.parent) not in str(exc.value)
 
 
@@ -94,7 +98,7 @@ def test_hls_playlist_pointing_at_another_local_file_is_refused(lair):
     before = unsafe_probe(playlist)
     if "format_name=hls" in before.stdout:  # the attack is real on this build
         assert "codec_name=pcm_s16le" in before.stdout
-    assert_refused(playlist)
+    assert_refused(playlist, "hls")
 
 
 @pytest.mark.parametrize("name", ["concat.wav", "list.ffconcat", "innocent.mp3"])
@@ -104,13 +108,13 @@ def test_concat_script_is_refused_whatever_it_is_called(lair, name):
     before = unsafe_probe(script)
     if before.returncode == 0:
         assert "format_name=concat" in before.stdout and "codec_name=pcm_s16le" in before.stdout
-    assert_refused(script)
+    assert_refused(script, "concat")
 
 
 def test_self_referencing_concat_script_is_refused_without_crashing(lair):
     script = lair / "selfref.wav"
     script.write_text("ffconcat version 1.0\nfile selfref.wav\n")
-    assert_refused(script)  # unrestricted FFprobe recurses until it crashes on this file
+    assert_refused(script, "concat")  # unrestricted FFprobe recurses until it crashes on this file
 
 
 def test_image_sequence_pattern_is_refused(lair):
@@ -129,7 +133,7 @@ def test_image_sequence_pattern_is_refused(lair):
     assert probed.returncode != 0 and is_refused_format(probed.stderr)
     with pytest.raises(ProbeError) as exc:
         probe_file(pattern)
-    assert str(exc.value) == REFUSED_FORMAT_MESSAGE
+    assert str(exc.value) == refused_format_message("image2")
     # An ordinary single image is still opened (and reported as having no audio).
     env = probe_file(lair / "frame000.png")
     assert [e.code for e in env.analysis.errors] == ["no_audio_stream"]
@@ -141,7 +145,7 @@ def test_script_that_synthesises_audio_is_refused_even_when_named_wav(lair):
     before = unsafe_probe(script)
     if before.returncode == 0:
         assert "format_name=sbg" in before.stdout  # plain FFprobe presents this text file as audio
-        assert_refused(script)
+        assert_refused(script, "sbg")
     else:  # this build does not recognise the script; it must still not be reported as audio
         with pytest.raises(ProbeError):
             probe_file(script)
@@ -153,7 +157,7 @@ def test_text_rendered_as_video_is_refused(lair):
     before = unsafe_probe(note)
     if "format_name=tty" not in before.stdout:
         pytest.skip("this FFmpeg build has no tty demuxer")
-    assert_refused(note)
+    assert_refused(note, "tty")
 
 
 @pytest.mark.parametrize(
@@ -205,6 +209,88 @@ def test_scrub_paths_and_refusal_text_carry_no_local_path(lair):
     assert str(lair) not in str(exc.value)
     assert "3dostr" not in str(exc.value)  # the allow-list itself is not dumped into the message
     assert scrub_paths(f"file:{playlist.resolve()}: bad", playlist, "shown.m3u8") == "shown.m3u8: bad"
+
+
+def test_refusal_wording_states_only_what_was_determined():
+    generic = refused_format_message()
+    assert generic == REFUSED_FORMAT_MESSAGE
+    for text in (generic, refused_format_message("image2")):
+        # It says what FFprobe detected and that the type is not opened; it does not claim to
+        # know that the file *is* a playlist or a script.
+        assert "this is a playlist" not in text and "identified this file as" in text
+        assert "No other file was opened." in text
+    assert "'image2'" in refused_format_message("image2")
+
+
+def test_refusal_is_recognised_only_as_a_log_line():
+    assert refused_format_name("[hls @ 0x55d0] [error] Format not on whitelist 'aac,wav'") == "hls"
+    assert refused_format_name("[concat @ 0x55d0] Format not on whitelist 'aac,wav'") == "concat"
+    assert refused_format_name("noise\n[image2 @ 0x1] [error] Format not on whitelist 'wav'\nmore") == "image2"
+    # The same words as part of a file name that FFprobe prints are not a refusal.
+    assert refused_format_name("[error] file:/x/Format not on whitelist 'a'.wav: Invalid data found") is None
+    assert not is_refused_format("Format not on whitelist.wav: Invalid data found when processing input")
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["Format not on whitelist.wav", "x\n[hls @ 0x1] [error] Format not on whitelist 'y.wav", "[hls] Format not on whitelist '.wav"],
+)
+def test_file_name_cannot_fake_a_refusal(lair, media, name):
+    fake = lair / name
+    shutil.copy(media["garbage"], fake)  # not media at all
+    with pytest.raises(ProbeError) as exc:
+        probe_file(fake)
+    assert "Refused" not in str(exc.value) and "Invalid data" in str(exc.value)
+    # And a real, readable file with such a name is simply read.
+    shutil.copy(lair / "good.wav", fake)
+    assert probe_file(fake).analysis.results.container.format_name == "wav"
+
+
+def test_headerless_data_with_an_image_extension_is_not_called_a_playlist(lair):
+    raw = lair / "x.raw"  # FFmpeg guesses "image2" for this from the extension alone
+    raw.write_bytes(bytes(range(256)) * 64)
+    with pytest.raises(ProbeError) as exc:
+        probe_file(raw)
+    message = str(exc.value)
+    if "Refused" not in message:
+        pytest.skip("this FFmpeg build does not guess an image sequence for .raw")
+    assert message == refused_format_message("image2")
+    assert "this is a playlist" not in message
+
+
+def test_scrub_paths_removes_every_spelling_of_the_path(tmp_path):
+    folder = tmp_path / "ctl\x01dir"
+    path = folder / "esc\x1bbad.wav"
+    resolved = str(path.resolve())
+    as_ffmpeg_prints_it = resolved.replace("\x01", "?").replace("\x1b", "?")  # av_log masks control bytes
+    for text in (f"file:{resolved}: Invalid data", f"file:{as_ffmpeg_prints_it}: Invalid data",
+                 f"{as_ffmpeg_prints_it}: Invalid data"):
+        assert scrub_paths(text, path, "shown.wav") == "shown.wav: Invalid data"
+    # Non-UTF-8 bytes that a caller decoded lossily.
+    odd = Path(os.fsdecode(os.fsencode(tmp_path) + b"/caf\xe9.wav"))
+    lossy = os.fsencode(odd.resolve()).decode("utf-8", "replace")
+    assert scrub_paths(f"file:{lossy}: bad", odd, "shown.wav") == "shown.wav: bad"
+    # The folder on its own, and a path spelt some other way that still ends in the file's name.
+    plain = tmp_path / "a.wav"
+    assert scrub_paths(f"cannot open {tmp_path.resolve()}/other.bin", plain) == "cannot open other.bin"
+    assert scrub_paths("file:/somewhere/else/a.wav: bad", plain) == "a.wav: bad"
+    assert scrub_paths("error at /mnt/x y/a.wav!", plain, "label/a.wav") == "error at label/a.wav!"
+    # Ordinary text and a label that looks like a path are left alone.
+    assert scrub_paths("input/output error, ratio 1/2", plain) == "input/output error, ratio 1/2"
+    assert scrub_paths(f"file:{plain.resolve()}: bad", plain, "odd!/sub/a.wav") == "odd!/sub/a.wav: bad"
+    relative = "Album (2019)/CD 1/a.wav: Invalid data found"  # a name relative to a scanned folder
+    assert scrub_paths(relative, plain) == relative
+
+
+@pytest.mark.parametrize("name", ["esc\x1bbad.wav", "bell\x07.wav", "ctl\x01\x1f.wav"])
+def test_unreadable_file_with_control_characters_in_its_name_does_not_leak_its_path(tmp_path, media, name):
+    path = tmp_path / name
+    shutil.copy(media["garbage"], path)
+    with pytest.raises(ProbeError) as exc:
+        probe_file(path)
+    message = str(exc.value)
+    assert str(tmp_path) not in message and "file:" not in message and "/" not in message
+    assert "Invalid data" in message
 
 
 def test_display_text_shows_undecodable_bytes():

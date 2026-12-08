@@ -30,23 +30,39 @@ def frames_to_seconds(frame: int, sample_rate_hz: int) -> float:
     return frame / sample_rate_hz
 
 
+# Above 2**53 frames a float can no longer tell neighbouring frames apart (at 48 kHz that
+# is about 5,900 years), so no frame index can be given for such a position.
+MAX_EXACT_FRAMES = 2**53
+
+
 def seconds_to_frame(seconds: float, sample_rate_hz: int) -> int:
     """Convert seconds to the index of the frame that *contains* that instant.
 
     Returns the frame ``n`` with ``frames_to_seconds(n) <= seconds < frames_to_seconds(n + 1)``,
     so ``seconds_to_frame(frames_to_seconds(n, sr), sr) == n`` for every frame index
-    ``n``. The first guess ``floor(seconds * sr)`` can be one frame off because of
+    ``n`` below 2**52. The first guess ``floor(seconds * sr)`` can be one frame off because of
     floating-point rounding (from about 8.5 minutes at 44.1 kHz), so it is corrected
     against the exact definition instead of being nudged by a fixed epsilon.
+
+    Raises ``ValueError`` for a position at or beyond ``MAX_EXACT_FRAMES`` frames, where
+    frames are no longer distinguishable; the function always returns at once.
     """
     _require_positive(sample_rate_hz, "sample_rate_hz")
     if not (seconds >= 0) or math.isinf(seconds):
         raise ValueError("seconds must be a finite number >= 0")
-    frame = int(math.floor(seconds * sample_rate_hz))
-    while (frame + 1) / sample_rate_hz <= seconds:
-        frame += 1
-    while frame > 0 and frame / sample_rate_hz > seconds:
-        frame -= 1
+    product = seconds * sample_rate_hz
+    if product >= MAX_EXACT_FRAMES:
+        raise ValueError(f"position is beyond the range in which frames can be told apart ({MAX_EXACT_FRAMES} frames)")
+    frame = int(math.floor(product))
+    # Below the limit the first guess is at most one frame off; the bound keeps the
+    # correction from ever running away.
+    for _ in range(4):
+        if (frame + 1) / sample_rate_hz <= seconds:
+            frame += 1
+        elif frame > 0 and frame / sample_rate_hz > seconds:
+            frame -= 1
+        else:
+            break
     return frame
 
 
