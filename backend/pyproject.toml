@@ -1,0 +1,34 @@
+[project]
+name = "audio-workbench"
+version = "0.1.0"
+description = "Local-first audio inspection, analysis, cleanup and research workbench (core engine, CLI and local API)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "Dhayanithi A" }]
+dependencies = [
+    "numpy>=1.26",
+    "pydantic>=2.6",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+]
+
+[project.scripts]
+audio-workbench = "audio_workbench.cli:main"
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.14.0",
+    "pytest>=8",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/audio_workbench"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
