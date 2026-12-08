@@ -214,9 +214,9 @@ In these routes `{id}` is the `file_id` returned by `POST /api/files`: a random 
 | `GET /api/files/{id}/original` | The stored copy's bytes. Byte ranges are supported. `HEAD` is answered too. |
 | `GET /api/files/{id}/proxy` | The playback proxy (FLAC). Byte ranges are supported. `HEAD` is answered too. `404 proxy_not_needed` for a file played from its original bytes; `422 proxy_unsupported` (or `no_audio_stream`) for a file that cannot be played. |
 
-For `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`: a method a route does not take is answered `405 method_not_allowed`, with an `Allow` header naming the methods it takes, and a path under `/api` that no route serves is answered `404 not_found`. Any other method is answered `405 method_not_allowed`, on any path.
+A method a route under `/api` does not take, whatever the method, is answered `405 method_not_allowed`, with an `Allow` header naming the methods it takes; a path under `/api` that no route serves is answered `404 not_found`.
 
-**Requests from web pages.** A request with any method other than `GET`, `HEAD` and `OPTIONS` that carries an `Origin` header other than `http://` followed by its own `Host` header is refused with `403 cross_origin`. Requests without `Origin`, such as those from `curl`, are not affected. Request bodies are limited to 64 KiB (`413 request_too_large`), except the upload to `POST /api/files`, which has its own limit. Every response except a `500` from an unexpected internal error carries `Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin` and `Referrer-Policy: no-referrer`. Responses outside `/api` (the web UI's files) carry `Cache-Control: no-cache`, except those under `/assets/`, whose names carry a hash of their content: `Cache-Control: public, max-age=31536000, immutable`.
+**Requests from web pages.** A request with any method other than `GET`, `HEAD` and `OPTIONS` that carries an `Origin` header other than `http://` followed by its own `Host` header is refused with `403 cross_origin`. Requests without `Origin`, such as those from `curl`, are not affected. Request bodies are limited to 64 KiB (`413 request_too_large`), except the upload to `POST /api/files`, which has its own limit. Every response, an unexpected internal error's `500` included, carries `Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin` and `Referrer-Policy: no-referrer`. Responses outside `/api` (the web UI's files) carry `Cache-Control: no-cache`, except files found under `/assets/`, whose names carry a hash of their content: `Cache-Control: public, max-age=31536000, immutable`. A missing asset is answered `404` with `no-cache`.
 
 **File object**: `file_id`, `display_name`, `technical` (a `technical_probe` envelope), `playback`, `decoded` (`true` once the decode exists).
 
@@ -252,9 +252,9 @@ A job object:
 | `created_at`, `started_at`, `finished_at` | Unix time in seconds; `null` until reached. |
 | `revision` | The service-wide change counter at this job's last change. |
 
-`GET /api/jobs` returns `{"revision": n, "jobs": […]}`. With `since=<revision>` it returns only jobs changed after that revision; with `file_id=` only that file's. `POST /api/jobs/{job_id}/cancel` returns the job: a queued job is cancelled at once, a running one stops at its next check, a finished one is unchanged.
+`GET /api/jobs` returns `{"revision": n, "jobs": […], "removed": […], "resync": false}`. With `since=<revision>` it returns only jobs changed after that revision, and `removed` lists the ids of jobs that left the list after it (see below); with `file_id=` only that file's jobs. The service remembers the last 1024 removals: when `since` is older than that, `resync` is `true`, and the client should ask again without `since` and replace its list. Without `since`, `removed` is empty and `resync` is `false`. `POST /api/jobs/{job_id}/cancel` returns the job: a queued job is cancelled at once, a running one stops at its next check, a finished one is unchanged.
 
-Jobs live in memory. The last 200 finished jobs are kept. Closing a file cancels its jobs and removes them from the list: queued and finished jobs at once, a running job when it stops. Until then a running job is listed as `running` with `cancel_requested: true`. A removed job no longer appears in `GET /api/jobs`, including with `since=`, and `GET /api/jobs/{job_id}` answers `404 job_not_found`. Nothing survives a restart of the service.
+Jobs live in memory. The last 200 finished jobs are kept. Closing a file cancels its jobs and removes them from the list: queued and finished jobs at once, a running job when it stops. Until then a running job is listed as `running` with `cancel_requested: true`. A removed job no longer appears in `jobs`; a client polling with `since=` finds its id in `removed`. `GET /api/jobs/{job_id}` answers `404 job_not_found` for it. A finished job that ages out of the 200 kept is removed the same way. Nothing survives a restart of the service.
 
 ### Waveform requests
 
@@ -288,7 +288,7 @@ Draw from the header, not from the request: columns are aligned to a fixed grid,
 
 A cell is the maximum of the codes of the frames and bins it covers. A band shows the bins whose centre frequency lies in it, or the single nearest bin when it is narrower than a bin. Nothing is averaged or interpolated.
 
-The service keeps the two most recently used spectrograms per file. An older one must be requested again with a job. A tile request for a spectrogram whose stored files can no longer be read answers `409 spectrogram_not_started`, and the service forgets that spectrogram, so the next job request computes it again. The web UI requests a spectrogram again by itself when a tile or the spectrogram description answers `spectrogram_not_started` or `spectrogram_pending`.
+The service keeps the two most recently used spectrograms per file. An older one must be requested again with a job. A tile request for a spectrogram whose stored files can no longer be read answers `409 spectrogram_not_started`, and the service forgets that spectrogram, so the next job request computes it again. The web UI requests a spectrogram again by itself, once, when a tile or the spectrogram description answers `spectrogram_not_started` or `spectrogram_pending`; if it is lost again before a tile loads, the error is shown instead. The decoded audio is handled the same way: a waveform request whose cache files can no longer be read answers `409 decode_not_started`, the service forgets the cache, and the web UI requests the decode again once.
 
 ### Errors
 
@@ -298,7 +298,7 @@ Every error from an `/api` route has the same JSON body:
 { "detail": "The decode of this file is still being prepared.", "code": "decode_pending", "job": { } }
 ```
 
-`detail` is a sentence for the user, `code` is stable, and `job` is the job that is producing or failed to produce what was asked for, or `null`. There are two exceptions. A request whose `Host` header is not a loopback name is answered `400` with a plain-text body. An unexpected internal error is answered `500` with a plain-text body and without the headers listed under "Requests from web pages".
+`detail` is a sentence for the user, `code` is stable, and `job` is the job that is producing or failed to produce what was asked for, or `null`. There is one exception: a request whose `Host` header is not a loopback name is answered `400` with a plain-text body. An unexpected internal error is answered `500 internal_error` with the usual body; its details go to the service log, never to the client.
 
 | Status | Codes |
 |---|---|
@@ -310,12 +310,13 @@ Every error from an `/api` route has the same JSON body:
 | 413 | `file_too_large` (over the upload limit), `request_too_large` (any other request body over 64 KiB) |
 | 415 | `unsupported_media_type` (the upload is not `application/octet-stream`) |
 | 422 | `invalid_parameter`, `not_media`, `no_audio_stream`, `proxy_unsupported`, and the error code of a failed job |
+| 500 | `internal_error` (an unexpected failure; see the service log) |
 | 503 | `media_tool_unavailable` |
 | 507 | `workspace_full` (the upload does not fit in the free disk space) |
 
 An HTTP error raised by the framework itself with any other status carries the code `http_error`.
 
-Requests for results never wait. `…_not_started` means nobody asked for the product, or it was cancelled, is no longer kept, or can no longer be read; `…_pending` means a job is queued or running. If the latest job failed, the request answers `422` with that job's error.
+Requests for results never wait. `…_not_started` means nobody asked for the product, or it was cancelled, is no longer kept, or can no longer be read (its `detail` then says it is no longer available, and the product must be requested again with a job; the service has forgotten it, so that job really makes it again); `…_pending` means a job is queued or running. If the latest job failed, the request answers `422` with that job's error.
 
 Codes a failed job can carry in `error.code`:
 

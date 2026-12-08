@@ -14,7 +14,7 @@ A web page cannot read a local path. It only receives file contents after the us
 - The service binds to `127.0.0.1`, accepts only loopback `Host` headers, and sends no CORS headers.
 - Uploads are limited in size (default 2 GiB).
 
-Amended 2026-12-09: other web pages cannot act through the service either. A request with any method but `GET`, `HEAD` and `OPTIONS` whose `Origin` header is not `http://` followed by its own `Host` header is refused with `403 cross_origin`. Every response except a `500` from an unexpected internal error forbids framing (`Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options: DENY`) and embedding by another origin (`Cross-Origin-Resource-Policy: same-origin`). Request bodies other than the upload are limited to 64 KiB.
+Amended 2026-12-09: other web pages cannot act through the service either. A request with any method but `GET`, `HEAD` and `OPTIONS` whose `Origin` header is not `http://` followed by its own `Host` header is refused with `403 cross_origin`. Every response, an unexpected internal error's `500` included, forbids framing (`Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options: DENY`) and embedding by another origin (`Cross-Origin-Resource-Policy: same-origin`). Request bodies other than the upload are limited to 64 KiB.
 
 ## Consequences
 
