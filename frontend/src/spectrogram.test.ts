@@ -5,6 +5,7 @@ import {
   cellAt,
   codeToDb,
   defaultNFft,
+  N_FFT_CHOICES,
   formatFrequency,
   formatLevel,
   frequencyTicks,
@@ -229,5 +230,13 @@ describe("what a cell really shows", () => {
     expect(formatBand(996.09375, 1019.53125)).toBe("0.996 – 1.020 kHz");
     expect(formatBand(23964.84375, 24000)).toBe("23.965 – 24.000 kHz");
     expect(formatBand(2000, 12000)).toBe("2.0 – 12.0 kHz");
+  });
+});
+
+describe("window size choices", () => {
+  it("always offer the size chosen by default, so the control shows what was computed", () => {
+    for (const sr of [4000, 8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000]) {
+      expect(N_FFT_CHOICES).toContain(defaultNFft(sr));
+    }
   });
 });

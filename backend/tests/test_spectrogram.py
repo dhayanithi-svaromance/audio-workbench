@@ -190,7 +190,8 @@ def test_t10_pooled_levels_are_exact(noise, tmp_path):
         got = store.read_columns(level, 0, store.columns[level])
         want = np.stack([q0[i * f:(i + 1) * f].max(axis=0) for i in range(store.columns[level])])
         assert np.array_equal(got, want), f"level {level}"
-    assert [p.name for p in store.paths] == [f"spec.L{i}.u8" for i in range(len(store.columns))]
+    tag = store.paths[0].name.split(".")[1]
+    assert [p.name for p in store.paths] == [f"spec.{tag}.L{i}.u8" for i in range(len(store.columns))]
     assert not list(tmp_path.glob("*.partial"))
     store.delete()
     assert not list(tmp_path.iterdir())

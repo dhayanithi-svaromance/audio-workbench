@@ -462,6 +462,38 @@ def test_only_two_spectrograms_are_kept_per_file(client, media):
     assert not list(folder.glob("*.partial"))
 
 
+def test_a_late_delete_of_an_evicted_spectrogram_never_touches_its_rebuild(client, media):
+    """Window 512 -> 1024 -> 4096 -> 512 again, while the eviction of the first 512 is still deleting."""
+    fid = decoded(client, media["mono_s16"])
+    of = client.app.state.workspace._files[fid]
+    stores = []
+    for n_fft in (512, 1024, 4096, 512):
+        assert ensure(client, fid, "spectrogram", n_fft=n_fft).status_code == 202
+        run(client)
+        stores.append(of.spectrograms[(n_fft, "0")])
+    first, rebuilt = stores[0], stores[3]
+    assert first is not rebuilt and not set(first.paths) & set(rebuilt.paths)
+    first.delete()  # the evicting thread runs late, after the rebuild was renamed into place
+    whole = {"n_fft": 512, "start_sample": 0, "end_sample": 44100, "max_columns": 8, "rows": 16}
+    r = client.get(f"/api/files/{fid}/spectrogram/tile", params=whole)
+    assert r.status_code == 200 and json.loads(r.headers["X-AWB-Tile"])["level"] > 0
+
+
+def test_a_spectrogram_that_can_no_longer_be_read_is_computed_again_on_request(client, media):
+    fid = decoded(client, media["mono_s16"])
+    assert ensure(client, fid, "spectrogram", n_fft=1024).status_code == 202
+    run(client)
+    of = client.app.state.workspace._files[fid]
+    of.spectrograms[(1024, "0")].delete()  # files gone behind the service's back
+    r = client.get(f"/api/files/{fid}/spectrogram/tile", params={"n_fft": 1024, "start_sample": 0, "end_sample": 44100, "max_columns": 8, "rows": 16})
+    assert r.status_code == 409 and r.json()["code"] == "spectrogram_not_started"
+    # The answer is now true: asking again starts a job instead of claiming it is ready.
+    assert ensure(client, fid, "spectrogram", n_fft=1024).status_code == 202
+    run(client)
+    r = client.get(f"/api/files/{fid}/spectrogram/tile", params={"n_fft": 1024, "start_sample": 0, "end_sample": 44100, "max_columns": 8, "rows": 16})
+    assert r.status_code == 200
+
+
 # -------------------------------------------------------------- hardening
 def test_rejects_wrong_content_type(client):
     r = client.post("/api/files", params={"name": "x.wav"}, content=b"abc", headers={"content-type": "text/plain"})

@@ -283,6 +283,7 @@ export function FileView({ file, tab, active = true }: Props) {
                 onSelect={setSelection}
                 onSelectionPreview={setPreview}
                 onViewChange={changeView}
+                onGone={spectrogram.retry}
               />
             ) : (
               <div className="spectrogram-pending">

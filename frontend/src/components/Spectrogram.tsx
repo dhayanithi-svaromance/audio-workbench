@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { getSpectrogramTile, type SpectrogramInfo, type TileQuery } from "../api";
+import { ApiError, getSpectrogramTile, type SpectrogramInfo, type TileQuery } from "../api";
 import { prepareCanvas, useContentWidth, useDevicePixelRatio } from "../canvas";
 import { formatTime } from "../format";
 import {
@@ -106,6 +106,8 @@ interface Props {
   onSelect: (selection: Selection | null) => void;
   onSelectionPreview: (selection: Selection | null | undefined) => void;
   onViewChange: (update: ViewUpdate) => void;
+  /** The service no longer holds this spectrogram (evicted, or its files were lost): compute it again. */
+  onGone?: () => void;
 }
 
 /**
@@ -118,7 +120,7 @@ interface Props {
  * is shown at lower resolution but never in the wrong place. Parts of the view that no
  * tile covers are hatched, not painted as silence.
  */
-export function Spectrogram({ fileId, info, duration, view, selection, player, scale, dbMin, dbMax, onSelect, onSelectionPreview, onViewChange }: Props) {
+export function Spectrogram({ fileId, info, duration, view, selection, player, scale, dbMin, dbMax, onSelect, onSelectionPreview, onViewChange, onGone }: Props) {
   const frameRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
@@ -127,6 +129,8 @@ export function Spectrogram({ fileId, info, duration, view, selection, player, s
   const dpr = useDevicePixelRatio();
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
+  const onGoneRef = useRef(onGone);
+  onGoneRef.current = onGone;
 
   const { fmin, fmax } = displayedBand(scale, info.sample_rate_hz);
   const rows = clamp(Math.round(HEIGHT * dpr), 1, info.max_tile_rows);
@@ -247,6 +251,10 @@ export function Spectrogram({ fileId, info, duration, view, selection, player, s
       })
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
+        if (err instanceof ApiError && err.code === "spectrogram_not_started" && onGoneRef.current) {
+          onGoneRef.current();
+          return;
+        }
         setError(err instanceof Error ? err.message : "The spectrogram could not be loaded.");
       })
       .finally(() => {

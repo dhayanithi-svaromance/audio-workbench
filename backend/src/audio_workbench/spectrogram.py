@@ -413,8 +413,10 @@ def build_spectrogram(
 ) -> SpectrogramStore:
     """Compute the spectrogram and write the whole pyramid under ``folder``.
 
-    Files are written as ``<stem>.L<n>.<tag>.partial`` and renamed to ``<stem>.L<n>.u8`` only when
-    every level is complete. On any failure the partial files are removed.
+    Files are written as ``<stem>.L<n>.<tag>.partial`` and renamed to ``<stem>.<tag>.L<n>.u8`` only
+    when every level is complete. On any failure the partial files are removed. The final names
+    carry ``tag`` too, so deleting an evicted pyramid can never remove the files of a later build
+    with the same parameters.
     """
     hop = n_fft // HOP_DIVISOR
     bins = n_fft // 2 + 1
@@ -428,7 +430,7 @@ def build_spectrogram(
         )
     guard.check_free(folder, needed)
     partial = [folder / f"{stem}.L{i}.{tag}.partial" for i in range(len(counts))]
-    final = [folder / f"{stem}.L{i}.u8" for i in range(len(counts))]
+    final = [folder / f"{stem}.{tag}.L{i}.u8" for i in range(len(counts))]
     try:
         with open(partial[0], "wb") as out:
             def keep(codes: np.ndarray) -> None:

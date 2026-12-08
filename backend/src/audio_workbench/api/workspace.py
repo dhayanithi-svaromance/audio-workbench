@@ -603,7 +603,12 @@ class Workspace:
                 scale=scale, fmin_hz=fmin, fmax_hz=min(fmax, nyquist),
             )
         except (StoreError, OSError) as exc:
-            # The pyramid was evicted or the file closed between the lookup and the read.
+            # The pyramid was evicted or the file closed between the lookup and the read, or its
+            # files are damaged. Forget it, so that asking for it again really computes it again.
+            with self._lock:
+                key = (store.n_fft, store.channel)
+                if of.spectrograms.get(key) is store:
+                    del of.spectrograms[key]
             raise Problem(409, "spectrogram_not_started", "The spectrogram is no longer available; request it again.") from exc
 
 

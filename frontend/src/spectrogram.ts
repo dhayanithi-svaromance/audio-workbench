@@ -308,7 +308,8 @@ export function formatBand(lowHz: number, highHz: number): string {
 }
 
 /** Default transform sizes offered in the UI and the default for a sample rate (about 43 ms). */
-export const N_FFT_CHOICES = [512, 1024, 2048, 4096, 8192, 16384] as const;
+/** Transform sizes offered in the UI: the same set the service accepts (spectrogram.py, ALLOWED_N_FFT). */
+export const N_FFT_CHOICES = [256, 512, 1024, 2048, 4096, 8192, 16384] as const;
 
 export function defaultNFft(sampleRate: number): number {
   const exact = Math.max(1, sampleRate * (2048 / 48000));
