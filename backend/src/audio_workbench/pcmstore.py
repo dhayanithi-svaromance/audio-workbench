@@ -24,8 +24,9 @@ from .decode import BASE_BUCKET_FRAMES, PeakAccumulator, plan_buckets, reduce_pe
 
 #: Free space is checked every this many chunks while writing.
 DISK_CHECK_EVERY = 64
-#: Largest block read from the PCM cache in one call when computing fine waveform buckets.
-MAX_DIRECT_FRAMES = BASE_BUCKET_FRAMES * 20000
+#: Largest block (bytes of float32 samples) read from the PCM cache in one call when computing fine
+#: waveform buckets, so a request costs the same bounded memory whatever its range and channel count.
+DIRECT_BLOCK_BYTES = 16 * 1024 * 1024
 
 
 class StoreError(RuntimeError):
@@ -155,12 +156,17 @@ class PcmStore:
             mins, maxs = reduce_peaks(mins, maxs, spb // BASE_BUCKET_FRAMES)
             return first, spb, mins, maxs, "base_peaks"
         acc = PeakAccumulator(self.channels, spb)
-        samples = self.read_frames(first, last)
-        mins, maxs = acc.add(samples)
+        block = max(1, DIRECT_BLOCK_BYTES // (4 * max(1, self.channels)) // spb) * spb
+        min_parts: list[np.ndarray] = []
+        max_parts: list[np.ndarray] = []
+        for at in range(first, last, block):
+            mins, maxs = acc.add(self.read_frames(at, min(last, at + block)))
+            min_parts.append(mins)
+            max_parts.append(maxs)
         tail_min, tail_max = acc.finish()
-        if tail_min.shape[0]:
-            mins, maxs = np.concatenate([mins, tail_min]), np.concatenate([maxs, tail_max])
-        return first, spb, mins, maxs, "samples"
+        min_parts.append(tail_min)
+        max_parts.append(tail_max)
+        return first, spb, np.concatenate(min_parts), np.concatenate(max_parts), "samples"
 
     def delete(self) -> None:
         for path in (self.pcm_path, self.peaks_path):

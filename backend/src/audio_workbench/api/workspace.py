@@ -68,6 +68,8 @@ from ..spectrogram import (
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 PROXY_TIMEOUT_SECONDS = 1800
 PROXY_MAX_CHANNELS = 8  # FLAC carries at most 8 channels
+#: Lowest fmin_hz on the logarithmic scale; far below any bin spacing, and keeps the band edges finite.
+MIN_LOG_FMIN_HZ = 1e-3
 PLAYBACK_MAX_CHANNELS = 8  # browsers refuse to play more, whatever the container
 SPECTROGRAMS_KEPT_PER_FILE = 2
 PROGRESS_INTERVAL_SECONDS = 0.1
@@ -591,8 +593,8 @@ class Workspace:
         nyquist = store.sample_rate_hz / 2
         fmax = nyquist if fmax_hz is None else fmax_hz
         fmin = (min(20.0, nyquist / 1000) if scale == "log" else 0.0) if fmin_hz is None else fmin_hz
-        if scale == "log" and fmin <= 0:
-            raise Problem(422, "invalid_parameter", "fmin_hz must be above 0 on the logarithmic scale.")
+        if scale == "log" and fmin < MIN_LOG_FMIN_HZ:
+            raise Problem(422, "invalid_parameter", f"fmin_hz must be at least {MIN_LOG_FMIN_HZ:g} Hz on the logarithmic scale.")
         if not (0 <= fmin < fmax <= nyquist * (1 + 1e-9)):
             raise Problem(422, "invalid_parameter", f"Need 0 <= fmin_hz < fmax_hz <= {nyquist:g} Hz (half the sample rate).")
         if end_sample <= start_sample:

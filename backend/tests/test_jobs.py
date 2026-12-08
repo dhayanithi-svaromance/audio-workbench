@@ -185,3 +185,33 @@ def test_since_polling_reports_only_changes():
     changed = m.list(since=rev)
     assert [j["id"] for j in changed["jobs"]] == [a["id"]] and changed["revision"] > rev
     assert [j["id"] for j in m.list(file_id="g")["jobs"]] == [b["id"]]
+
+
+def test_jobs_of_a_closed_file_leave_history_when_they_end():
+    import threading
+    from audio_workbench.jobs import JobManager
+
+    release = threading.Event()
+    jobs = JobManager(workers=1)
+    try:
+        def slow(ctx):
+            release.wait(5)
+            ctx.check_cancelled()
+
+        view, _ = jobs.submit("decode", "f1", {}, slow)
+        other, _ = jobs.submit("decode", "f2", {}, lambda ctx: None)
+        deadline = __import__("time").monotonic() + 5
+        while jobs.get(view["id"])["state"] != "running":
+            assert __import__("time").monotonic() < deadline
+        jobs.cancel_file("f1")
+        jobs.forget_file("f1")
+        release.set()
+        jobs.wait(other["id"])
+        deadline = __import__("time").monotonic() + 5
+        while jobs.get(view["id"]) is not None:
+            assert __import__("time").monotonic() < deadline, "the job of the closed file is still listed"
+        assert [j["file_id"] for j in jobs.list()["jobs"]] == ["f2"]
+    finally:
+        release.set()
+        jobs.shutdown(5)
+

@@ -216,7 +216,8 @@ def test_file_without_audio_is_handled_everywhere(client, tmp_path):
     assert body["playback"]["kind"] == "none" and body["playback"]["url"] is None and body["playback"]["ready"] is False
     r = ensure(client, fid, "decode")
     assert r.status_code == 422 and r.json()["code"] == "no_audio_stream"
-    assert client.get(f"/api/files/{fid}/proxy").status_code == 404
+    r = client.get(f"/api/files/{fid}/proxy")
+    assert r.status_code == 422 and r.json()["code"] == "no_audio_stream"  # not "played from its original bytes"
     r = ensure(client, fid, "proxy")
     assert r.status_code == 422 and r.json()["code"] == "no_audio_stream"  # not "ready": there is nothing to play
     assert ensure(client, fid, "spectrogram").json()["code"] == "decode_not_started"
@@ -495,6 +496,104 @@ def test_a_spectrogram_that_can_no_longer_be_read_is_computed_again_on_request(c
 
 
 # -------------------------------------------------------------- hardening
+def test_state_changing_requests_from_other_web_pages_are_refused(client, media):
+    fid = opened(client, media["mono_s16"])
+    for origin in ("http://evil.example", "null", "http://127.0.0.1:9999", "https://127.0.0.1:8765"):
+        h = {"Origin": origin}
+        r = client.post(f"/api/files/{fid}/jobs", json={"kind": "decode", "params": {}}, headers=h)
+        assert r.status_code == 403 and r.json()["code"] == "cross_origin", origin
+        assert client.delete(f"/api/files/{fid}", headers=h).status_code == 403
+        r = client.post("/api/files", params={"name": "x.wav"}, content=b"RIFF", headers={**OCTET, **h})
+        assert r.status_code == 403
+    assert [f["file_id"] for f in client.get("/api/files").json()] == [fid]  # nothing was closed or opened
+    assert client.app.state.jobs.list()["jobs"] == []  # nothing was started
+    # The UI itself (same origin), and tools that send no Origin, are served as before.
+    assert client.post(f"/api/files/{fid}/jobs", json={"kind": "decode", "params": {}}, headers={"Origin": BASE}).status_code == 202
+    assert client.delete(f"/api/files/{fid}").status_code == 204
+    # Reading is not an action: a GET with a foreign Origin is answered (no CORS header, so the page cannot read it).
+    r = client.get("/api/health", headers={"Origin": "http://evil.example"})
+    assert r.status_code == 200 and "access-control-allow-origin" not in r.headers
+
+
+def test_request_bodies_other_than_the_upload_are_small(client, media):
+    fid = opened(client, media["mono_s16"])
+    big = b"x" * (64 * 1024 + 1)
+    r = client.post(f"/api/files/{fid}/jobs", content=big, headers={"content-type": "text/plain"})
+    assert r.status_code == 413 and r.json()["code"] == "request_too_large"
+
+    def chunks():  # no Content-Length: the limit holds while the body streams in
+        for _ in range(100):
+            yield b"x" * 4096
+
+    r = client.post(f"/api/files/{fid}/jobs", content=chunks(), headers={"content-type": "application/json"})
+    assert r.status_code == 413
+    r = client.post("/api/files/nope/jobs", content=big, headers={"content-type": "application/json"})
+    assert r.status_code == 413  # refused before anything else is looked at
+    assert ensure(client, fid, "decode").status_code == 202  # ordinary requests are unaffected
+
+
+def test_every_response_refuses_framing_and_cross_origin_embedding(client, media, tmp_path):
+    fid = opened(client, media["mono_s16"])
+    for r in (client.get("/api/health"), client.get(f"/api/files/{fid}/original"), client.get("/api/nope"),
+              client.post(f"/api/files/{fid}/jobs", json={"kind": "x"})):
+        assert r.headers["content-security-policy"] == "frame-ancestors 'none'"
+        assert r.headers["x-frame-options"] == "DENY"
+        assert r.headers["x-content-type-options"] == "nosniff"
+        assert r.headers["cross-origin-resource-policy"] == "same-origin"
+
+
+def test_the_ui_is_never_served_stale_after_an_upgrade(tmp_path, monkeypatch):
+    monkeypatch.setenv("AWB_MIN_FREE_MB", "0")
+    ui = tmp_path / "ui"
+    (ui / "assets").mkdir(parents=True)
+    (ui / "index.html").write_text("<!doctype html><title>t</title>")
+    (ui / "assets" / "index-abc123.js").write_text("console.log(1)")
+    with TestClient(create_app(static_dir=ui, workspace_parent=tmp_path / "ws", job_workers=0), base_url=BASE) as c:
+        assert c.get("/").headers["cache-control"] == "no-cache"
+        assert c.get("/index.html").headers["cache-control"] == "no-cache"
+        assert c.get("/assets/index-abc123.js").headers["cache-control"] == "public, max-age=31536000, immutable"
+        assert c.get("/").headers["x-frame-options"] == "DENY"
+        # Paths under /api never reach the static files, even with a UI present.
+        r = c.get("/api/files/x/jobs")
+        assert r.status_code == 405 and r.headers["allow"] == "POST" and r.json()["code"] == "method_not_allowed"
+        r = c.get("/api/nothing/here")
+        assert r.status_code == 404 and r.json()["code"] == "not_found"
+
+
+def test_wrong_methods_and_head_requests_get_true_answers(client, media):
+    fid = opened(client, media["mono_s16"])
+    r = client.head(f"/api/files/{fid}/original")
+    assert r.status_code == 200 and int(r.headers["content-length"]) == media["mono_s16"].stat().st_size and r.content == b""
+    r = client.put(f"/api/files/{fid}")
+    assert r.status_code == 405 and r.headers["allow"] == "DELETE, GET"
+    r = client.get(f"/api/jobs/abc/cancel")
+    assert r.status_code == 405 and r.headers["allow"] == "POST"
+    r = client.head("/api/files/nope/original")
+    assert r.status_code == 404
+
+
+def test_the_published_api_description_matches_the_error_body(client):
+    spec = client.get("/api/openapi.json").json()
+    problem = spec["components"]["schemas"]["ProblemBody"]
+    assert set(problem["required"]) == {"detail", "code"}
+    for path, methods in spec["paths"].items():
+        for method, op in methods.items():
+            for status in ("404", "409", "422"):
+                schema = op["responses"][status]["content"]["application/json"]["schema"]
+                assert schema == {"$ref": "#/components/schemas/ProblemBody"}, (path, method, status)
+    assert "HTTPValidationError" not in spec["components"]["schemas"]
+
+
+def test_log_scale_lower_frequency_has_a_floor(client, media):
+    fid = decoded(client, media["mono_s16"])
+    assert ensure(client, fid, "spectrogram", n_fft=1024).status_code == 202
+    run(client)
+    q = {"n_fft": 1024, "start_sample": 0, "end_sample": 44100, "max_columns": 8, "rows": 16}
+    r = client.get(f"/api/files/{fid}/spectrogram/tile", params={**q, "fmin_hz": 1e-300})
+    assert r.status_code == 422 and r.json()["code"] == "invalid_parameter"
+    assert client.get(f"/api/files/{fid}/spectrogram/tile", params={**q, "fmin_hz": 1e-3}).status_code == 200
+
+
 def test_rejects_wrong_content_type(client):
     r = client.post("/api/files", params={"name": "x.wav"}, content=b"abc", headers={"content-type": "text/plain"})
     assert r.status_code == 415 and r.json()["code"] == "unsupported_media_type"

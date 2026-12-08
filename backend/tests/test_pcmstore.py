@@ -91,3 +91,26 @@ def test_truncated_cache_is_detected(tmp_path):
     with pytest.raises(StoreError) as err:
         store.read_frames(0, 5000)
     assert err.value.code == "cache_unreadable"
+
+
+def test_fine_waveform_is_read_in_bounded_blocks_with_identical_results(tmp_path, monkeypatch):
+    import audio_workbench.pcmstore as pcmstore
+
+    rng = np.random.default_rng(3)
+    x = rng.standard_normal((50_000, 3)).astype(np.float32)
+    store = build(tmp_path, x)
+    whole = store.waveform(1_234, 48_765, 20_000)
+    reads = []
+    real_read = store.read_frames
+
+    def counting(start, stop):
+        reads.append(stop - start)
+        return real_read(start, stop)
+
+    monkeypatch.setattr(pcmstore, "DIRECT_BLOCK_BYTES", 4 * 3 * 1000)  # 1,000 frames of 3 channels
+    monkeypatch.setattr(type(store), "read_frames", lambda self, start, stop: counting(start, stop))
+    blocked = store.waveform(1_234, 48_765, 20_000)
+    assert blocked[0] == whole[0] and blocked[1] == whole[1] and blocked[4] == "samples"
+    assert np.array_equal(blocked[2], whole[2]) and np.array_equal(blocked[3], whole[3])
+    assert len(reads) > 40 and max(reads) <= 1000
+

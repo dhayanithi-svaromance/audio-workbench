@@ -124,6 +124,7 @@ class JobManager:
         self._revision = 0
         self._history, self._clock, self._new_id = history, clock, new_id
         self._stopping = False
+        self._forgotten: set[str] = set()             # closed files: their jobs leave history when they end
         self._threads: list[threading.Thread] = []
         n = default_workers() if workers is None else workers
         for i in range(n):                              # workers=0 -> inline mode for tests (run_pending)
@@ -198,7 +199,7 @@ class JobManager:
         hooks: list[Callable[[], None]] = []
         ids: list[str] = []
         with self._lock:
-            for job in self._jobs.values():
+            for job in list(self._jobs.values()):
                 if job.file_id == file_id and job.state not in TERMINAL:
                     hooks += self._cancel_locked(job)
                     ids.append(job.id)
@@ -207,8 +208,9 @@ class JobManager:
         return ids
 
     def forget_file(self, file_id: str) -> None:
-        """Drop terminal jobs of a closed file from history."""
+        """Drop the jobs of a closed file from history: finished ones now, running ones when they end."""
         with self._lock:
+            self._forgotten.add(file_id)
             for jid in [j.id for j in self._jobs.values() if j.file_id == file_id and j.state in TERMINAL]:
                 self._drop(jid)
 
@@ -242,7 +244,7 @@ class JobManager:
         hooks: list[Callable[[], None]] = []
         with self._lock:
             self._stopping = True
-            for job in self._jobs.values():
+            for job in list(self._jobs.values()):
                 if job.state not in TERMINAL:
                     hooks += self._cancel_locked(job)
             self._changed.notify_all()
@@ -317,6 +319,8 @@ class JobManager:
             job.progress = 1.0
         job.fn, job.cancel_hooks = None, []
         self._touch(job)
+        if job.file_id in self._forgotten:
+            self._drop(job.id)
         self._evict()
 
     def _report(self, job: Job, progress: float | None, message: str | None) -> None:

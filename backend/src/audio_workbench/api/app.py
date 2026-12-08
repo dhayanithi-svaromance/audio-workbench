@@ -7,6 +7,11 @@ Security model (docs/adr/0004-local-service-and-file-access.md):
   explicit user action in the UI (file picker / drag-and-drop) and are copied
   into a temporary session workspace.
 * No CORS headers are sent, so other origins cannot read responses.
+* Pages on other origins cannot act through the service either: a state-changing
+  request whose Origin is not the service's own is refused, no page may frame the
+  UI, and responses may not be embedded cross-origin (LocalGuard below).
+* Request bodies are bounded: 64 KiB for everything but the file upload, which
+  has its own limit.
 * No page served by the service loads anything from another origin (the
   interactive API documentation pages, which use a CDN, are switched off).
 
@@ -27,6 +32,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, Query, Request
+from fastapi.routing import APIRoute
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
@@ -35,7 +41,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import ClientDisconnect
-from starlette.types import Receive, Scope, Send
+from starlette.routing import Match
+from starlette.types import Message, Receive, Scope, Send
 
 from .. import __version__
 from ..jobs import JobManager
@@ -59,6 +66,120 @@ NO_UI_PAGE = """<!doctype html><html lang="en"><meta charset="utf-8"><title>Audi
 <p>From a source checkout, run <code>npm ci</code> and <code>npm run build</code> in the <code>frontend</code>
 folder and restart the service, or set <code>AWB_STATIC_DIR</code> to a folder containing the built interface.</p>
 <p>The API is available under <code>/api</code>; try <a href="/api/health">/api/health</a>.</p></body></html>"""
+
+
+#: Largest request body accepted anywhere but the file upload (job requests are a few hundred bytes).
+SMALL_BODY_BYTES = 64 * 1024
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+SECURITY_HEADERS = (
+    (b"content-security-policy", b"frame-ancestors 'none'"),
+    (b"x-frame-options", b"DENY"),
+    (b"x-content-type-options", b"nosniff"),
+    (b"cross-origin-resource-policy", b"same-origin"),
+    (b"referrer-policy", b"no-referrer"),
+)
+
+
+class ProblemBody(BaseModel):
+    """Every error answer of the service."""
+
+    detail: str = Field(description="What went wrong, in plain words.")
+    code: str = Field(description="Stable machine-readable reason, e.g. 'decode_pending'.")
+    job: dict[str, Any] | None = Field(
+        default=None, description="The job that is producing, or failed to produce, what was asked for."
+    )
+
+
+PROBLEM_RESPONSES: dict[int | str, dict[str, Any]] = {
+    status: {"model": ProblemBody, "description": text}
+    for status, text in {
+        400: "The request or upload was incomplete.",
+        403: "Refused: the request came from another web page.",
+        404: "No such file, job or route in this session.",
+        405: "The route does not accept this method.",
+        409: "What was asked for is not ready yet; 'job' says what is making it.",
+        413: "The request or file is larger than allowed.",
+        415: "Wrong content type.",
+        422: "A parameter is not valid, or the work cannot be done for this file.",
+        503: "FFmpeg or FFprobe is not available.",
+        507: "Not enough free disk space in the session workspace.",
+    }.items()
+}
+
+
+class LocalGuard:
+    """Keeps other web pages from acting through the service, bounds request bodies, sets safe headers.
+
+    * A state-changing request (not GET/HEAD/OPTIONS) that carries an Origin other than the
+      service's own is refused with 403. Browsers send Origin on such requests; tools such as
+      curl send none and are let through (they are not a web page acting for someone else).
+    * Every request body except the file upload is read here, up to ``SMALL_BODY_BYTES``, before
+      the application sees it; a larger one is refused with 413 without being kept in memory.
+    * Every response says it may not be framed or embedded by another origin, and the UI's own
+      files are cached safely: ``index.html`` is checked on every visit, hashed assets forever.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        method = scope["method"]
+        path = scope["path"]
+        headers = dict(scope["headers"])
+        static = not path.startswith("/api/") and path != "/api"
+
+        async def send_safely(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                out = [(k, v) for k, v in message.get("headers", []) if k.lower() not in {h for h, _ in SECURITY_HEADERS}]
+                out += list(SECURITY_HEADERS)
+                if static and not any(k.lower() == b"cache-control" for k, _ in out):
+                    immutable = path.startswith("/assets/")
+                    out.append((b"cache-control", b"public, max-age=31536000, immutable" if immutable else b"no-cache"))
+                message = {**message, "headers": out}
+            await send(message)
+
+        if method not in SAFE_METHODS:
+            origin = headers.get(b"origin")
+            host = headers.get(b"host", b"")
+            if origin is not None and origin != b"http://" + host:
+                problem = Problem(403, "cross_origin", "Requests from other web pages are refused by the local service.")
+                await _problem_response(problem)(scope, receive, send_safely)
+                return
+        if method == "POST" and path == "/api/files":
+            await self.app(scope, receive, send_safely)  # the upload route enforces its own limit while streaming
+            return
+        declared = headers.get(b"content-length", b"")
+        if declared.isdigit() and int(declared) > SMALL_BODY_BYTES:
+            await _problem_response(_too_large())(scope, receive, send_safely)
+            return
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body += message.get("body", b"")
+            if len(body) > SMALL_BODY_BYTES:
+                await _problem_response(_too_large())(scope, receive, send_safely)
+                return
+            if not message.get("more_body", False):
+                break
+        replayed = False
+
+        async def replay() -> Message:
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
+            return await receive()  # only the disconnect is left to come
+
+        await self.app(scope, replay, send_safely)
+
+
+def _too_large() -> Problem:
+    return Problem(413, "request_too_large", f"Request bodies are limited to {SMALL_BODY_BYTES // 1024} KiB.")
 
 
 class EnsureRequest(BaseModel):
@@ -132,9 +253,10 @@ def create_app(
 
     app = FastAPI(
         title="Audio Workbench local service", version=__version__, lifespan=lifespan,
-        docs_url=None, redoc_url=None, openapi_url="/api/openapi.json",
+        docs_url=None, redoc_url=None, openapi_url="/api/openapi.json", responses=PROBLEM_RESPONSES,
     )
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(allowed_hosts))
+    app.add_middleware(LocalGuard)
 
     @app.exception_handler(Problem)
     async def on_problem(request: Request, exc: Problem) -> JSONResponse:
@@ -367,9 +489,40 @@ def create_app(
     @app.get("/api/files/{file_id}/proxy")
     def proxy(request: Request, file_id: str) -> FileResponse:
         of = get_file(request, file_id)
+        playback = of.playback()
+        if playback["kind"] == "none":
+            has_audio = bool(of.technical.analysis.results.audio_streams)
+            raise Problem(422, "proxy_unsupported" if has_audio else "no_audio_stream", playback["note"])
         if not of.needs_proxy():
             raise Problem(404, "proxy_not_needed", "This file is played from its original bytes; it has no proxy.")
         return MissingFileSafeResponse(ws(request).require_proxy(of), media_type="audio/flac")
+
+    # Playback files answer HEAD as well (size and type without the body), for tools that check first.
+    app.add_api_route("/api/files/{file_id}/original", original, methods=["HEAD"], include_in_schema=False)
+    app.add_api_route("/api/files/{file_id}/proxy", proxy, methods=["HEAD"], include_in_schema=False)
+
+    # A path under /api that no route serves is answered here, never by the UI's static files:
+    # 405 with the methods the route really takes, or 404.
+    @app.api_route(
+        "/api/{rest:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], include_in_schema=False
+    )
+    def api_fallback(request: Request, rest: str) -> JSONResponse:
+        allowed: set[str] = set()
+        for route in app.router.routes:
+            if isinstance(route, APIRoute) and route.endpoint is not api_fallback:
+                match, _ = route.matches(request.scope)
+                if match == Match.PARTIAL:
+                    allowed |= route.methods
+        if allowed:
+            return JSONResponse(
+                status_code=405,
+                content={"detail": "Method Not Allowed", "code": "method_not_allowed", "job": None},
+                headers={"Allow": ", ".join(sorted(allowed)), "Cache-Control": "no-store"},
+            )
+        return JSONResponse(
+            status_code=404, content={"detail": "Not Found", "code": "not_found", "job": None},
+            headers={"Cache-Control": "no-store"},
+        )
 
     static = static_dir or _default_static_dir()
     app.state.ui_available = bool(static and (static / "index.html").is_file())
