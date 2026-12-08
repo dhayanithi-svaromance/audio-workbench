@@ -338,7 +338,7 @@ export function Spectrogram({ fileId, info, duration, view, selection, player, s
           role="img"
           aria-label={
             `Spectrogram, ${formatFrequency(fmin)} to ${formatFrequency(fmax)} on a ${scale === "log" ? "logarithmic" : "linear"} ` +
-            `frequency axis, levels from ${dbMin} to ${dbMax} dBFS. It follows the waveform's view, selection and playhead; ` +
+            `frequency axis, levels from ${signedDb(dbMin)} to ${signedDb(dbMax)} dBFS. It follows the waveform's view, selection and playhead; ` +
             "use the waveform for keyboard control."
           }
           {...handlers}
@@ -397,6 +397,11 @@ interface ControlsProps {
 }
 
 /** Analysis and display settings. Window size and channel start a new computation; the rest is instant. */
+/** A whole-decibel level with a real minus sign, as the readout writes it. */
+function signedDb(db: number): string {
+  return `${db > 0 ? "+" : db < 0 ? "−" : ""}${Math.abs(db)}`;
+}
+
 export function SpectrogramControls({ sampleRate, channels, settings, onChange }: ControlsProps) {
   const set = (patch: Partial<SpectrogramSettings>) => onChange({ ...settings, ...patch });
   return (
@@ -432,7 +437,7 @@ export function SpectrogramControls({ sampleRate, channels, settings, onChange }
         </select>
       </label>
       <label>
-        <span>Darkest at {settings.dbMin} dBFS</span>
+        <span>Darkest at {signedDb(settings.dbMin)} dBFS</span>
         <input
           type="range"
           min={-150}
@@ -446,7 +451,7 @@ export function SpectrogramControls({ sampleRate, channels, settings, onChange }
         />
       </label>
       <label>
-        <span>Brightest at {settings.dbMax > 0 ? "+" : ""}{settings.dbMax} dBFS</span>
+        <span>Brightest at {signedDb(settings.dbMax)} dBFS</span>
         <input
           type="range"
           min={-90}
@@ -460,12 +465,9 @@ export function SpectrogramControls({ sampleRate, channels, settings, onChange }
         />
       </label>
       <div className="spectrogram-legend" aria-hidden="true">
-        <span>{settings.dbMin}</span>
+        <span>{signedDb(settings.dbMin)}</span>
         <span className="spectrogram-legend-bar" style={{ background: legendGradient() }} />
-        <span>
-          {settings.dbMax > 0 ? "+" : ""}
-          {settings.dbMax} dBFS
-        </span>
+        <span>{signedDb(settings.dbMax)} dBFS</span>
       </div>
     </div>
   );
