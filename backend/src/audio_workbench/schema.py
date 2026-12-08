@@ -90,22 +90,66 @@ class AudioStreamInfo(_Model):
     codec_long_name: str | None = None
     codec_profile: str | None = None
     compression: Literal["lossless", "lossy", "unknown"]
-    sample_rate_hz: int | None
-    channels: int | None
+    sample_rate_hz: int | None = Field(description="Null when FFprobe could not determine it (never 0).")
+    channels: int | None = Field(description="Null when FFprobe could not determine it (never 0).")
     channel_layout: str | None = Field(description="FFmpeg channel layout name, or null if not declared.")
     decoder_sample_format: str | None = Field(
         description="Sample format FFmpeg's decoder outputs (e.g. s16, s32, fltp). Not the source recording precision."
     )
     stored_bit_depth: int | None = Field(
-        description="Bit depth stored by a lossless/PCM codec. Null for lossy codecs, where it has no meaning."
+        description=(
+            "Bits stored per sample by a lossless/PCM codec (the container size of one sample). "
+            "Null for lossy codecs, where it has no meaning, and for codecs whose compression is unknown."
+        )
     )
     stored_sample_type: Literal["integer", "float"] | None = None
     bit_depth_note: str | None = None
     bitrate_bps: int | None = None
-    bitrate_source: Literal["stream", "container", "unavailable"] = "unavailable"
+    bitrate_source: Literal["stream", "container", "measured", "unavailable"] = Field(
+        default="unavailable",
+        description=(
+            "'stream': declared by the stream header and consistent with the file (exact for PCM, otherwise "
+            "within 5 % of the whole-file or measured bitrate, or uncheckable; see bitrate_note). 'container': whole-file "
+            "bitrate of a file whose only stream is this one (includes header overhead). 'measured': total "
+            "size of this stream's packets divided by its duration."
+        ),
+    )
     duration_seconds: float | None = None
     start_time_seconds: float | None = None
     tags: dict[str, str] = Field(default_factory=dict)
+    # ---- Added after schema 1.0 was first published; all optional (additive). ----
+    valid_bits_per_sample: int | None = Field(
+        default=None,
+        description=(
+            "WAVE_FORMAT_EXTENSIBLE only: bits of each stored sample that the header declares as meaningful "
+            "(e.g. 20 in a 24-bit container). Null when the file does not declare it."
+        ),
+    )
+    decoder_override: str | None = Field(
+        default=None,
+        description=(
+            "Set when FFprobe chose a decoder that contradicts the file's own header. The value is the FFmpeg "
+            "decoder that must be forced when decoding (passed as '-c:a <value>' before the input)."
+        ),
+    )
+    nominal_bitrate_bps: int | None = Field(
+        default=None,
+        description=(
+            "Bitrate declared by the stream header as FFprobe reports it. A declared or nominal value "
+            "(for Vorbis the encoder's target), not a measurement; compare with bitrate_bps."
+        ),
+    )
+    bitrate_note: str | None = Field(default=None, description="Plain-language note on how bitrate_bps was obtained.")
+    duration_source: Literal["stream", "stream_tag", "header"] | None = Field(
+        default=None,
+        description=(
+            "Where duration_seconds comes from: the stream's own duration field, a stream tag "
+            "(Matroska/WebM DURATION), or Audio Workbench's reading of the container header."
+        ),
+    )
+    duration_is_estimate: bool = Field(
+        default=False, description="True when FFprobe estimated this duration from the bitrate."
+    )
 
 
 class ArtworkInfo(_Model):
@@ -125,12 +169,36 @@ class ContainerInfo(_Model):
     start_time_seconds: float | None = None
     overall_bitrate_bps: int | None = None
     stream_count: int = 0
+    duration_is_estimate: bool = Field(
+        default=False,
+        description=(
+            "True when FFprobe estimated the duration from the bitrate because the file does not declare one "
+            "(e.g. raw ADTS AAC, MP3 without a Xing/VBRI header). Treat duration_seconds as approximate."
+        ),
+    )
 
 
 class ExtensionCheck(_Model):
     extension: str
     expected_extensions: list[str]
     status: Literal["match", "mismatch", "unknown"]
+
+
+class DataSizeCheck(_Model):
+    """Audio data size declared by the container header compared with the bytes present."""
+
+    container: Literal["wav", "rf64", "w64", "aiff"]
+    declared_bytes: int | None = Field(
+        description="Audio data size the header declares; null when the header leaves it open (streamed file)."
+    )
+    present_bytes: int = Field(description="Bytes present in the file from the start of the audio data.")
+    missing_bytes: int = Field(description="Declared bytes that are not in the file; 0 when complete.")
+    missing_frames: int | None = Field(
+        default=None, description="Missing sample frames; only for uncompressed PCM, where it is exact."
+    )
+    missing_seconds: float | None = Field(
+        default=None, description="Missing duration; only for uncompressed PCM, where it is exact."
+    )
 
 
 class TechnicalReport(_Model):
@@ -142,6 +210,10 @@ class TechnicalReport(_Model):
     artwork: list[ArtworkInfo] = Field(default_factory=list)
     tags: dict[str, str] = Field(default_factory=dict)
     extension_check: ExtensionCheck
+    data_size_check: DataSizeCheck | None = Field(
+        default=None,
+        description="Present for RIFF/WAVE, RF64/BW64, Wave64 and AIFF files whose header could be read.",
+    )
 
 
 # --------------------------------------------------------------------------- #
