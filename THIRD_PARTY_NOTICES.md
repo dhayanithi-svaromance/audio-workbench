@@ -6,7 +6,7 @@ Audio Workbench's own code is MIT-licensed (see [LICENSE](LICENSE)). This file l
 
 | Program | Used for | Licence |
 |---|---|---|
-| [FFmpeg / FFprobe](https://ffmpeg.org/) | Probing, decoding, playback proxy | **Depends on how the copy was built**: LGPL-2.1-or-later by default, GPL-2.0-or-later with `--enable-gpl`, version 3 of either with `--enable-version3`, and not redistributable with `--enable-nonfree` |
+| [FFmpeg / FFprobe](https://ffmpeg.org/) | Probing, decoding, encoding the playback proxy | **Depends on how the copy was built**: LGPL-2.1-or-later by default, GPL-2.0-or-later with `--enable-gpl`, version 3 of either with `--enable-version3`, and not redistributable with `--enable-nonfree` |
 
 Audio Workbench does not include, link to or redistribute FFmpeg. It runs the copy you install as a separate program. To see the licence of your copy, run `ffmpeg -L`; to see its build options, run `ffmpeg -buildconf`. For reference, the Ubuntu build used in development (6.1.1-3ubuntu5) reports `--enable-gpl`.
 
@@ -18,7 +18,7 @@ Any future installer that ships FFmpeg must be reviewed first: the exact build, 
 
 | Package | Version | Licence | Used for |
 |---|---|---|---|
-| [NumPy](https://numpy.org/) | 2.5.5 | BSD-3-Clause (bundled components: 0BSD, MIT, Zlib, CC0-1.0) | Waveform peak computation |
+| [NumPy](https://numpy.org/) | 2.5.5 | BSD-3-Clause (bundled components: 0BSD, MIT, Zlib, CC0-1.0) | Waveform peaks, spectrogram (FFT) |
 | [Pydantic](https://docs.pydantic.dev/) | 2.14.4 | MIT | Result schema and validation |
 | [pydantic-core](https://github.com/pydantic/pydantic-core) | 2.50.5 | MIT | Dependency of Pydantic |
 | [FastAPI](https://fastapi.tiangolo.com/) | 0.165.2 | MIT | Local HTTP service |
@@ -33,8 +33,9 @@ Any future installer that ships FFmpeg must be reviewed first: the exact build, 
 | [typing-extensions](https://github.com/python/typing_extensions) | 4.16.0 | PSF-2.0 | Dependency of several packages |
 | [typing-inspection](https://github.com/pydantic/typing-inspection) | 0.4.5 | MIT | Dependency of Pydantic |
 | [opentelemetry-api](https://opentelemetry.io/) | 1.46.1 | Apache-2.0 | Dependency of FastAPI (see note) |
+| [exceptiongroup](https://github.com/agronholm/exceptiongroup) | 1.3.2 | MIT | Dependency of AnyIO, on Python 3.10 only |
 
-On Python 3.10 the lock file selects older releases of some of these packages, with the same licences.
+The versions above are those selected for Python 3.12 and newer. On Python 3.10 and 3.11 the lock file selects older releases of some of these packages (for example NumPy 2.2.6 and 2.4.6), with the same licences.
 
 **Note on `opentelemetry-api`.** FastAPI depends on this package. It is only the interface: no OpenTelemetry SDK and no exporter is installed or configured, so nothing is collected or sent. Audio Workbench has no telemetry. This was checked on the development machine: the SDK module is absent and the active tracer provider is the no-op proxy.
 
@@ -44,8 +45,15 @@ On Python 3.10 the lock file selects older releases of some of these packages, w
 |---|---|---|---|
 | [React](https://react.dev/) | 19.3.1 | MIT | UI |
 | [React DOM](https://react.dev/) | 19.3.1 | MIT | UI |
+| [scheduler](https://github.com/facebook/react) | 0.28.0 | MIT | Dependency of React DOM |
 
-The waveform is drawn by this project's own code. No charting or audio library is included.
+The waveform and the spectrogram are drawn by this project's own code. No charting or audio library is included.
+
+## Data included in the source
+
+| Item | Where | Origin and licence |
+|---|---|---|
+| "Magma" colour map, sampled at 10 points | `frontend/src/spectrogram.ts` | From matplotlib, CC0, as stated in the source comment. Used to colour the spectrogram. |
 
 ## Development only (not part of a running install)
 
@@ -53,7 +61,7 @@ The waveform is drawn by this project's own code. No charting or audio library i
 |---|---|---|---|
 | [pytest](https://pytest.org/) | 9.2.0 | MIT | Python tests |
 | [httpx2](https://pypi.org/project/httpx2/) | 2.18.1 | BSD-3-Clause | Test client for the local API |
-| [Hatchling](https://hatch.pypa.io/) | (build time) | MIT | Builds the Python package |
+| [Hatchling](https://hatch.pypa.io/) | 1.27 or newer, at build time | MIT | Builds the Python package. `backend/pyproject.toml` requires `hatchling>=1.27` so that the licence fields and the licence file are written into the package |
 | [Vite](https://vite.dev/) | 8.4.2 | MIT | UI build and dev server |
 | [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react) | 6.3.1 | MIT | UI build |
 | [TypeScript](https://www.typescriptlang.org/) | 7.0.2 | Apache-2.0 | Type checking |
@@ -64,7 +72,7 @@ Development tools bring their own transitive dependencies; see `backend/uv.lock`
 
 ## Models, datasets and audio
 
-None. This release contains no pretrained models, no datasets and no audio files. Test audio is synthesised by FFmpeg when the tests run.
+None. This release contains no pretrained models, no datasets and no audio files. Test audio is created when the tests run, by FFmpeg or written byte by byte.
 
 ## Evaluated and not adopted
 
