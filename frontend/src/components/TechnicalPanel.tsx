@@ -1,6 +1,8 @@
 import type { ReactNode } from "react";
 import type { Envelope, OpenedFile, TechnicalReport, WaveformPeaks } from "../api";
-import { formatBitrate, formatBytes, formatChannels, formatSampleRate, formatTime, MISSING } from "../format";
+import { formatBitrate, formatBytes, formatChannels, formatCount, formatSampleRate, formatTime, MISSING } from "../format";
+import { technicalReportExport, toReportJson } from "../reportExport";
+import type { DecodeState } from "../summary";
 import { Issues } from "./Issues";
 
 function Row({ label, children }: { label: string; children: ReactNode }) {
@@ -35,7 +37,7 @@ export function bitDepthText(stream: TechnicalReport["audio_streams"][number]): 
 }
 
 function downloadJson(name: string, data: unknown) {
-  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const blob = new Blob([toReportJson(data)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -47,9 +49,18 @@ function downloadJson(name: string, data: unknown) {
 interface Props {
   file: OpenedFile;
   waveform: Envelope<WaveformPeaks> | null;
+  /** Progress of the full decode. Defaults to what `waveform` implies. */
+  decodeState?: DecodeState;
 }
 
-export function TechnicalPanel({ file, waveform }: Props) {
+const EXPORT_NOTE: Record<DecodeState, string> = {
+  none: "The export holds the header inspection only: there is no audio stream to decode.",
+  pending: "The export is available when the decode check has finished, so that it is complete.",
+  done: "The export holds two results: the header inspection and the full decode check.",
+  failed: "The decode check did not produce a result (see the error above), so the export holds the header inspection only.",
+};
+
+export function TechnicalPanel({ file, waveform, decodeState = waveform ? "done" : "pending" }: Props) {
   const env = file.technical;
   const rep = env.analysis.results;
   const c = rep.container;
@@ -57,17 +68,15 @@ export function TechnicalPanel({ file, waveform }: Props) {
   const tags = Object.entries(rep.tags);
 
   const exportReport = () => {
-    // Peak arrays are display data; the export keeps the decode check without them.
-    const decodeCheck = waveform
-      ? { ...waveform.analysis, results: { ...waveform.analysis.results, peaks: undefined } }
-      : null;
-    downloadJson(`${file.display_name}.technical.json`, { ...env, decode_check: decodeCheck });
+    // A list of complete result envelopes, each exactly as the service produced it.
+    downloadJson(`${file.display_name}.technical.json`, technicalReportExport(env, waveform));
   };
 
   return (
     <div className="panel">
       <div className="panel-actions">
-        <button type="button" className="button" onClick={exportReport}>
+        <span className="muted small">{EXPORT_NOTE[decodeState]}</span>
+        <button type="button" className="button" onClick={exportReport} disabled={decodeState === "pending"}>
           Export technical report (JSON)
         </button>
       </div>
@@ -94,8 +103,10 @@ export function TechnicalPanel({ file, waveform }: Props) {
         <Row label="Duration (container)">{seconds(c.duration_seconds)}</Row>
         <Row label="Duration (decoded)">
           {waveform
-            ? `${seconds(waveform.analysis.results.decoded_duration_seconds)} — ${waveform.analysis.results.decoded_frames.toLocaleString("en-US")} frames`
-            : "Decoding…"}
+            ? `${seconds(waveform.analysis.results.decoded_duration_seconds)} — ${formatCount(waveform.analysis.results.decoded_frames, "frame")}`
+            : decodeState === "pending"
+              ? "Decoding…"
+              : MISSING}
         </Row>
         <Row label="Start time">{c.start_time_seconds != null ? `${c.start_time_seconds.toFixed(6)} s` : MISSING}</Row>
         <Row label="Overall bitrate">{formatBitrate(c.overall_bitrate_bps)}</Row>
@@ -119,8 +130,12 @@ export function TechnicalPanel({ file, waveform }: Props) {
             <code>{s.decoder_sample_format ?? MISSING}</code>
             <span className="note">What FFmpeg's decoder produces; not the precision of the original recording.</span>
           </Row>
-          <Row label="Bitrate">
+          <Row label="Bitrate (declared)">
             {formatBitrate(s.bitrate_bps)}
+            <span className="note">
+              As reported by FFprobe from the file's headers, not measured from the audio. For variable-bitrate files it
+              can differ from the true average.
+            </span>
             {s.bitrate_source === "container" && <span className="note">Taken from the container; the stream does not declare one.</span>}
             <span className="note">Constant/variable mode is not reported by FFprobe and is not inferred.</span>
           </Row>
@@ -139,7 +154,9 @@ export function TechnicalPanel({ file, waveform }: Props) {
           emptyText={
             waveform
               ? "No problems found by header inspection or by decoding the full stream."
-              : "No problems found by header inspection. Full decode check in progress…"
+              : decodeState === "pending"
+                ? "No problems found by header inspection. Full decode check in progress…"
+                : "No problems found by header inspection. The full decode check did not produce a result."
           }
         />
       </section>

@@ -108,6 +108,13 @@ export interface OpenedFile {
   playback: Playback;
 }
 
+/** One entry of GET /api/files. */
+export interface HeldFile {
+  file_id: string;
+  display_name: string;
+  sha256: string | null;
+}
+
 export interface Health {
   status: string;
   version: string;
@@ -138,13 +145,40 @@ async function parse<T>(response: Response): Promise<T> {
   throw new ApiError(detail, response.status);
 }
 
+/** The local service could not be reached at all (stopped, restarting, or blocked). */
+export class ServiceUnreachableError extends ApiError {
+  constructor() {
+    super("The local Audio Workbench service is not reachable. Check that it is still running.", 0);
+  }
+}
+
+const unreachableListeners = new Set<() => void>();
+
+/** Be told whenever a request fails because the service is unreachable. Returns an unsubscribe function. */
+export function onServiceUnreachable(listener: () => void): () => void {
+  unreachableListeners.add(listener);
+  return () => unreachableListeners.delete(listener);
+}
+
+/** fetch() that reports an unreachable service in plain words instead of "Failed to fetch". */
+async function request(input: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(input, init);
+  } catch (err) {
+    // An aborted request is the caller's own doing; everything else here is a network failure.
+    if (init?.signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) throw err;
+    unreachableListeners.forEach((listener) => listener());
+    throw new ServiceUnreachableError();
+  }
+}
+
 export async function getHealth(signal?: AbortSignal): Promise<Health> {
-  return parse<Health>(await fetch("/api/health", { signal }));
+  return parse<Health>(await request("/api/health", { signal }));
 }
 
 /** Send a user-selected file to the local service, which copies it into its session workspace. */
 export async function openFile(file: File, signal?: AbortSignal): Promise<OpenedFile> {
-  const response = await fetch(`/api/files?name=${encodeURIComponent(file.name)}`, {
+  const response = await request(`/api/files?name=${encodeURIComponent(file.name)}`, {
     method: "POST",
     headers: { "Content-Type": "application/octet-stream" },
     body: file,
@@ -153,10 +187,21 @@ export async function openFile(file: File, signal?: AbortSignal): Promise<Opened
   return parse<OpenedFile>(response);
 }
 
-export async function getWaveform(fileId: string, buckets: number, signal?: AbortSignal): Promise<Envelope<WaveformPeaks>> {
-  return parse<Envelope<WaveformPeaks>>(await fetch(`/api/files/${fileId}/waveform?buckets=${buckets}`, { signal }));
+/** Files the service already holds in this session (for example after the page was reloaded). */
+export async function listFiles(signal?: AbortSignal): Promise<HeldFile[]> {
+  return parse<HeldFile[]>(await request("/api/files", { signal }));
 }
 
+export async function getFile(fileId: string, signal?: AbortSignal): Promise<OpenedFile> {
+  return parse<OpenedFile>(await request(`/api/files/${fileId}`, { signal }));
+}
+
+export async function getWaveform(fileId: string, buckets: number, signal?: AbortSignal): Promise<Envelope<WaveformPeaks>> {
+  return parse<Envelope<WaveformPeaks>>(await request(`/api/files/${fileId}/waveform?buckets=${buckets}`, { signal }));
+}
+
+/** Ask the service to delete its copy. A file it no longer holds counts as closed. */
 export async function closeFile(fileId: string): Promise<void> {
-  await fetch(`/api/files/${fileId}`, { method: "DELETE" });
+  const response = await request(`/api/files/${fileId}`, { method: "DELETE" });
+  if (!response.ok && response.status !== 404) await parse<unknown>(response);
 }

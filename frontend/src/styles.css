@@ -6,6 +6,8 @@
   --surface: #ffffff;
   --surface-2: #ebe8e2;
   --border: #d5d0c6;
+  /* Edge of a form field: at least 3:1 against the card it sits on (WCAG 1.4.11). */
+  --field-border: #857f74;
   --text: #1d1b18;
   --muted: #5c574f;
   --accent: #0b6b5d;
@@ -40,6 +42,7 @@
     --surface: #1e2125;
     --surface-2: #272b30;
     --border: #3a3f46;
+    --field-border: #7d838c;
     --text: #ecebe8;
     --muted: #a9a59c;
     --accent: #4fc3ae;
@@ -232,12 +235,16 @@ button.section:hover {
   .section-active {
     border-bottom-color: var(--accent);
   }
-  /* Planned sections collapse to a compact row; the phase is still in the title attribute. */
+  /* Planned sections collapse to a compact row. The word "planned" stays visible, so
+     they are not told apart by colour alone; only the phase number is dropped. */
   .section-planned {
     font-size: 0.82rem;
     padding: 0.32rem 0.35rem;
   }
   .planned {
+    margin-left: 0.1rem;
+  }
+  .planned-phase {
     display: none;
   }
 }
@@ -352,6 +359,10 @@ button.file-name {
   display: grid;
   gap: 1rem;
 }
+/* Views of files that are open but not shown stay mounted; they must not take space. */
+.file-view[hidden] {
+  display: none;
+}
 .file-header h2 {
   font-size: 1.25rem;
   overflow-wrap: anywhere;
@@ -405,17 +416,38 @@ button.file-name {
 }
 .panel-actions {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: flex-end;
+  gap: 0.4rem 0.9rem;
 }
 
-.waveform {
-  display: block;
+/* The frame carries the border; the canvases inside are sized in whole CSS pixels
+   so that what is drawn and where the pointer lands use exactly the same width. */
+.waveform-frame {
+  position: relative;
   width: 100%;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--bg);
+}
+/* Both canvases are taken out of the flow: their pixel width must follow the frame,
+   never hold it open when the window gets narrower. */
+.waveform,
+.waveform-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: block;
+  border-radius: calc(var(--radius) - 1px);
+}
+.waveform {
   cursor: crosshair;
   touch-action: pan-y;
+}
+/* Selection and playhead: drawn above the waveform, never in the way of the pointer. */
+.waveform-overlay {
+  pointer-events: none;
 }
 .transport,
 .selection-row {
@@ -455,9 +487,16 @@ input[type="number"] {
   font-size: 0.9rem;
   color: var(--text);
   background: var(--bg);
-  border: 1px solid var(--border);
+  border: 1px solid var(--field-border);
   border-radius: var(--radius);
   padding: 0.3rem 0.45rem;
+}
+.selection-message {
+  flex-basis: 100%;
+  font-size: 0.87rem;
+}
+.selection-error {
+  color: var(--error);
 }
 
 /* ------------------------------------------------------------------ facts */
