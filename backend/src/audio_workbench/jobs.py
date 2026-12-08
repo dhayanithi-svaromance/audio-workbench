@@ -1,6 +1,6 @@
 """In-process job queue for long-running work (decode, playback proxy, spectrogram).
 
-Design (docs/adr/0007-job-queue.md):
+Design (docs/adr/0007-background-jobs.md):
 
 * Daemon worker threads take jobs from a last-in-first-out queue, so the file the
   user opened most recently is served first.

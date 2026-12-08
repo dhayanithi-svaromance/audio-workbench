@@ -16,7 +16,7 @@ Security model (docs/adr/0004-local-service-and-file-access.md):
   interactive API documentation pages, which use a CDN, are switched off).
 
 Long work (decode, playback proxy, spectrogram) runs in background jobs; see
-``jobs.py`` and docs/adr/0007-job-queue.md. Requests never wait for a job: they
+``jobs.py`` and docs/adr/0007-background-jobs.md. Requests never wait for a job: they
 either return finished data or say, with a stable ``code``, what is missing.
 """
 

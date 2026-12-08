@@ -357,6 +357,8 @@ button.file-name {
 /* -------------------------------------------------------------- file view */
 .file-view {
   display: grid;
+  /* minmax(0, …) lets wide children (canvases, tables) shrink instead of widening the page. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
 }
 /* Views of files that are open but not shown stay mounted; they must not take space. */
@@ -370,7 +372,7 @@ button.file-name {
 }
 .summary {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(9.5rem, 100%), 1fr));
   margin: 0;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -401,6 +403,8 @@ button.file-name {
   border-radius: var(--radius);
   padding: 1rem;
   display: grid;
+  /* Without minmax(0, …) a canvas's intrinsic width sets the column's minimum. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.7rem;
 }
 .card h3 {
@@ -687,6 +691,9 @@ input[type="number"] {
 }
 .spectrogram-controls label {
   display: grid;
+  /* A long option text must not push the control past a narrow screen. */
+  grid-template-columns: minmax(0, auto);
+  max-width: 100%;
   gap: 0.2rem;
   color: var(--muted);
 }
@@ -701,6 +708,7 @@ input[type="number"] {
 }
 .spectrogram-controls input[type="range"] {
   width: 9.5rem;
+  max-width: 100%;
   accent-color: var(--accent);
 }
 .spectrogram-legend {
@@ -712,6 +720,8 @@ input[type="number"] {
 }
 .spectrogram-legend-bar {
   display: inline-block;
+  /* The gradient is data (the level scale); forced-colours mode must not erase it. */
+  forced-color-adjust: none;
   width: 7rem;
   height: 0.7rem;
   border: 1px solid var(--border);

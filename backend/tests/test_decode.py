@@ -1,3 +1,4 @@
+import json
 import subprocess
 import threading
 import time
@@ -541,3 +542,57 @@ def test_a_cancel_that_kills_the_decoder_is_still_a_cancel(tmp_path):
     with pytest.raises(Cancelled):
         decode_audio(path, probe_file(path), on_process=kill_soon, should_cancel=cancelled.is_set,
                      on_chunk=lambda c: time.sleep(0.02))
+
+
+def test_channel_extremes_matches_axis0_reduction() -> None:
+    from audio_workbench.decode import _channel_extremes
+
+    rng = np.random.default_rng(7)
+    for channels in (1, 2, 6):
+        chunk = rng.standard_normal((4097, channels)).astype(np.float32)
+        chunk[5, 0] = -0.0
+        lo, hi = _channel_extremes(chunk)
+        np.testing.assert_array_equal(lo, chunk.min(axis=0))
+        np.testing.assert_array_equal(hi, chunk.max(axis=0))
+        assert lo.dtype == hi.dtype == np.float32
+    special = np.array([[np.nan, 1.0], [0.5, np.inf], [-np.inf, 2.0]], dtype=np.float32)
+    lo, hi = _channel_extremes(special)
+    np.testing.assert_array_equal(lo, special.min(axis=0))
+    np.testing.assert_array_equal(hi, special.max(axis=0))
+    empty_ok = np.zeros((1, 3), dtype=np.float32)
+    np.testing.assert_array_equal(_channel_extremes(empty_ok)[0], np.zeros(3, dtype=np.float32))
+
+
+def test_round_peaks_vectorised_equals_python_round() -> None:
+    from audio_workbench.decode import PEAK_DECIMALS, round_peaks
+
+    rng = np.random.default_rng(11)
+    bits = rng.integers(0, 2**32, size=400_000, dtype=np.uint64).astype(np.uint32)
+    values = bits.view(np.float32)
+    values = values[np.isfinite(values)]
+    ties = (rng.integers(-400_000, 400_000, size=50_000) + 0.5) / 10**PEAK_DECIMALS
+    extra = np.array([0.0, -0.0, 1e-45, -1e-45, 3.4028235e38, -3.4028235e38, 0.000005, -0.000015],
+                     dtype=np.float32)
+    for column in (values, ties.astype(np.float32), extra, np.linspace(-4, 4, 100_001, dtype=np.float32)):
+        expected = [round(float(v), PEAK_DECIMALS) + 0.0 for v in column]
+        got = round_peaks(column)
+        assert got == expected
+        assert json.dumps(got) == json.dumps(expected)
+    assert round_peaks(np.array([-0.0], dtype=np.float32)) == [0.0]
+    assert str(round_peaks(np.array([-0.0], dtype=np.float32))[0]) == "0.0"
+
+
+def test_reduce_peaks_matches_reference() -> None:
+    from audio_workbench.decode import reduce_peaks
+
+    rng = np.random.default_rng(5)
+    for rows, channels, factor in ((1000, 2, 7), (999, 1, 10), (64, 6, 64), (5, 2, 9), (85 * 40 + 3, 2, 85)):
+        mins = rng.standard_normal((rows, channels)).astype(np.float32)
+        maxs = mins + np.float32(1)
+        lo, hi = reduce_peaks(mins, maxs, factor)
+        groups = range(0, rows, factor)
+        ref_lo = np.stack([mins[g:g + factor].min(axis=0) for g in groups])
+        ref_hi = np.stack([maxs[g:g + factor].max(axis=0) for g in groups])
+        np.testing.assert_array_equal(lo, ref_lo)
+        np.testing.assert_array_equal(hi, ref_hi)
+        assert lo.dtype == np.float32 and lo.flags.c_contiguous and hi.flags.c_contiguous
