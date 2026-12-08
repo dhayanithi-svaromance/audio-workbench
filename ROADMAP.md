@@ -36,26 +36,25 @@ Ongoing alongside the phases, not a Phase 0 gate:
 | Single-file drag-and-drop and file picker | ✅ | |
 | Multi-file selection | ✅ | Files open one after another; a failed file does not block the rest |
 | FFprobe technical report | ✅ | Container, codec, profile, rate, channels, bit depth, bitrate, duration, tags, artwork |
-| File integrity and metadata checks | ✅ | Extension vs. content, full-decode check, truncation, SHA-256 |
-| Waveform | ✅ | True per-channel min/max. Fixed resolution; not yet sample-accurate at high zoom |
-| Playback and region selection | ✅ | Play, seek, select, loop selection, keyboard control |
+| File integrity and metadata checks | ✅ | Extension vs. content, declared vs. present audio data (WAV, RF64, Wave64, AIFF), full-decode check, SHA-256. Formats without a declared length cannot reveal every truncation; each report says which |
+| Waveform | ✅ | True per-channel min/max at every zoom, down to single samples, read from one decode per file |
+| Playback and region selection | ✅ | Play, seek, select, loop selection, keyboard control. No playback above 8 channels |
 | Folder scan | 🟡 | CLI only (`scan`, recursive by opt-in). Not in the web UI |
 | CSV / JSON export | 🟡 | Batch CSV and JSON from the CLI; per-file JSON from the UI. No batch export in the UI |
 | Duplicate detection | 🟡 | Exact duplicates by SHA-256. Audio fingerprinting not started |
-| Spectrogram | ⬜ | |
+| Spectrogram | ✅ | On the waveform's timeline and selection; levels in dBFS; window size, channel, log or linear axis and level range selectable. Hop fixed at a quarter of the window; no zoom on the frequency axis |
 | Frequency spectrum | ⬜ | |
 | Conversion to WAV / FLAC / MP3 | ⬜ | |
-| Job queue: progress, cancel, retry, resume | ⬜ | The decoder and scanner accept a cancel callback; no queue or API yet |
-| Result cache keyed by hash + configuration | ⬜ | In-memory per session only |
+| Job queue: progress, cancel, retry, resume | 🟡 | Progress, cancel and retry for decode, playback proxy and spectrogram in the service and the web UI. No pause or resume; jobs do not survive a restart; folder scans do not use the queue |
+| Result cache keyed by hash + configuration | ⬜ | Decoded audio and spectrograms are cached on disk per opened file for the session only. Nothing is keyed by content hash and nothing survives a restart |
 
 **Next steps, in order**
 
-1. Job queue with progress events and cancellation; SQLite for jobs and cached results.
-2. Spectrogram and spectrum on the shared timeline, with FFT zero-padding labelled as display interpolation.
-3. Finer waveform peaks for the visible range, for sample-accurate zoom.
-4. Folder scan and batch table in the web UI, with CSV/JSON export.
-5. Conversion to WAV / FLAC / MP3 as new derivative files, with lossy-to-lossless warnings.
-6. Generate the UI's TypeScript types from the service's OpenAPI description.
+1. SQLite for jobs and cached results, keyed by content hash and configuration, so that results survive a restart.
+2. Frequency spectrum on the shared timeline, with FFT zero-padding labelled as display interpolation.
+3. Folder scan and batch table in the web UI, with CSV/JSON export.
+4. Conversion to WAV / FLAC / MP3 as new derivative files, with lossy-to-lossless warnings.
+5. Generate the UI's TypeScript types from the service's OpenAPI description.
 
 ## Phase 2 — Audio Health and guided cleanup ⬜
 
@@ -108,7 +107,7 @@ The first usable release is complete when every line below is ✅.
 |---|---|
 | Drag in one supported file and inspect its technical properties | ✅ |
 | Select a folder and get a table of file properties without loading the folder into memory | 🟡 CLI only |
-| Play audio and inspect a waveform **and spectrogram** on a shared timeline | 🟡 no spectrogram |
+| Play audio and inspect a waveform **and spectrogram** on a shared timeline | ✅ |
 | Inspect the spectrum and basic audio-health metrics | ⬜ |
 | Distinguish a measured noise floor from an uncertain estimate | ⬜ |
 | Suggest a plausible cleanup operation and explain its risk | ⬜ |
