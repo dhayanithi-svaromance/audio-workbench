@@ -153,6 +153,28 @@ describe("tick labels", () => {
     }
   });
 
+  it("never spaces ticks finer than a label can say (a header declaring a rate above 1 GHz)", () => {
+    // The reported case: 8 frames at a declared 2,000,000,000 Hz, a view of 4 ns.
+    // The step used to need 10 decimals while labels print at most 9, so pairs repeated.
+    expect(labels({ start: 0, end: 4e-9 }, 2).labels).toEqual(["0:00.000000000", "0:00.000000002", "0:00.000000004"]);
+    for (const maxTicks of [6, 10, 26]) {
+      const { ticks, labels: text } = labels({ start: 0, end: 4e-9 }, maxTicks);
+      expect(ticks.step).toBe(1e-9);
+      expect(ticks.decimals).toBe(9);
+      expect(text).toEqual(["0:00.000000000", "0:00.000000001", "0:00.000000002", "0:00.000000003", "0:00.000000004"]);
+    }
+    for (const span of [5e-10, 1e-9, 2.5e-9, 1e-8, 3e-8]) {
+      for (const start of [0, 1e-9, 12.3456789]) {
+        const { ticks, labels: text } = labels({ start, end: start + span }, 12);
+        expect(ticks.decimals).toBeLessThanOrEqual(9);
+        expect(new Set(text).size).toBe(text.length);
+        expect(ticks.times.length).toBeLessThanOrEqual(14);
+      }
+    }
+    expect(tickStep(4e-9, 10)).toBe(1e-9);
+    expect(tickStep(1e-12, 10)).toBe(1e-9);
+  });
+
   it("places ticks on whole multiples of the step without accumulating error", () => {
     const { times, step } = timeTicks({ start: 0, end: 3700 }, 11);
     expect(step).toBe(500);
@@ -251,10 +273,25 @@ describe("following the playhead", () => {
   it("pages forward when playback runs off the right edge", () => {
     expect(followPlayhead(view, 19.99, 20.01, 100)).toEqual({ start: 19.01, end: 29.01 });
   });
-  it("brings a loop restart or a keyboard seek back into view", () => {
-    expect(followPlayhead(view, 19.99, 2, 100)).toEqual({ start: 0, end: 10 });
+  it("brings a keyboard seek back into view, coming in from the side it left by", () => {
+    expect(revealTime(view, 2, 100)).toEqual({ start: 0, end: 10 });
+    expect(revealTime({ start: 50, end: 60 }, 45, 100)).toEqual({ start: 36, end: 46 });
+    expect(revealTime({ start: 50, end: 60 }, 65, 100)).toEqual({ start: 64, end: 74 });
     expect(revealTime(view, 0, 100)).toEqual({ start: 0, end: 10 });
     expect(revealTime(view, 100, 100)).toEqual({ start: 90, end: 100 });
+  });
+  it("shows what will be played after a loop restart, so the view does not turn twice", () => {
+    // The reported case: loop 5..10 s in a 2 s view. The restart used to show 3.2..5.2 s
+    // (1.8 s that is not played) and then page again a moment later.
+    const next = followPlayhead({ start: 10, end: 12 }, 11.9, 5, 20);
+    expect(next.start).toBeCloseTo(4.8, 9);
+    expect(next.end).toBeCloseTo(6.8, 9);
+    // Playback from the restart stays in that view for most of its width.
+    expect(followPlayhead(next, 5, 6.7, 20)).toBe(next);
+    // At the very start of the file the view cannot go further left.
+    expect(followPlayhead(view, 19.99, 0.2, 100)).toEqual({ start: 0, end: 10 });
+    // Same placement as when playback runs off the right edge.
+    expect(followPlayhead(view, 19.99, 2, 100)).toEqual({ start: 1, end: 11 });
   });
   it("does not pull the view back after the user scrolled away from the playhead", () => {
     expect(followPlayhead(view, 50, 50.02, 100)).toBe(view);
