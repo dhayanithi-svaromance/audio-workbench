@@ -130,3 +130,24 @@ export function commitSelectionDrafts(
   }
   return { selection: current, drafts: remaining, message: note };
 }
+
+/** What the Start/End fields hold beyond the selection itself. */
+export interface SelectionEditing {
+  drafts: SelectionDrafts;
+  message: DraftMessage | null;
+}
+
+export const NOT_EDITING: SelectionEditing = { drafts: NO_DRAFTS, message: null };
+
+/** A keystroke: the text stays in its field. The selection is not involved until the field is committed. */
+export function typeDraft(editing: SelectionEditing, edge: SelectionEdge, text: string): SelectionEditing {
+  return { ...editing, drafts: { ...editing.drafts, [edge]: text } };
+}
+
+/** Escape: the field shows the selection again; a message about the other field stays. */
+export function revertDraft(editing: SelectionEditing, edge: SelectionEdge): SelectionEditing {
+  return {
+    drafts: { ...editing.drafts, [edge]: null },
+    message: editing.message && editing.message.edge !== edge ? editing.message : null,
+  };
+}
